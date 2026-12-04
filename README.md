@@ -102,7 +102,7 @@ Chrome, Edge, or Firefox must already be installed. Firefox is the default.
 
 ## r37
 
-**Current stable release: r37**
+**Previous stable release: r37**
 
 r37 adds browserless/headless downloads, true pre-scan with recursive existing-file detection, live download status, User Page content-type filters, an Open Download Folder button, and persistent Windows settings.
 
@@ -118,3 +118,15 @@ r37 adds browserless/headless downloads, true pre-scan with recursive existing-f
 - Windows settings are now stored in `%APPDATA%\BepisDB Downloader\config.ini` so they survive deleting or replacing the extracted app folder.
 - On the first run after upgrading, an existing legacy `config.ini` beside the EXE is copied into AppData automatically when no persistent config exists yet.
 - After migration, AppData becomes the active settings store for browser choice, browser mode, page delay, close-browser preference, and default save location.
+
+
+## r38
+
+- Windows completion notifications with a Settings toggle.
+- Copy Failed IDs and Export Failed IDs for retrying unsuccessful downloads.
+- Separate Koikatsu and AI/HS2 default save locations.
+- Recent search URLs and User Page URLs, saved locally (up to 10 each).
+- Item-based percentage progress, downloaded totals, and collapsible raw output cleared for each new job.
+- Dark edit context menu and proportional header artwork with a soft navy fade and unboxed branding.
+- Stable updates check main; test branches retain their own update channels.
+- Download Queue is not included in this release.

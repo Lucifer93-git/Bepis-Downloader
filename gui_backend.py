@@ -9,7 +9,7 @@ from pathlib import Path
 
 import download as core
 
-APP_VERSION = "2026.11.09-r37"
+APP_VERSION = "2026.12.05-r38"
 
 # User settings are stored persistently by download.py (AppData on Windows).
 
@@ -311,6 +311,7 @@ def _run_listing(browser, session, data, page_delay, base_url, user_mode=False, 
         total_pages=total_pages,
         downloaded=session.downloaded,
         skipped=session.skipped,
+        processed=session.processed,
         items_total=len(scanned),
     )
 
@@ -332,6 +333,7 @@ def _run_listing(browser, session, data, page_delay, base_url, user_mode=False, 
                 total_pages=total_pages,
                 downloaded=session.downloaded,
                 skipped=session.skipped,
+                processed=session.processed,
                 items_total=len(scanned),
             )
             continue
@@ -372,6 +374,7 @@ def _run_listing(browser, session, data, page_delay, base_url, user_mode=False, 
                 total_pages=total_pages,
                 downloaded=session.downloaded,
                 skipped=session.skipped,
+                processed=session.processed,
                 items_total=len(scanned),
             )
             has_more = index < len(rows)-1 or any(p > page for p in missing_by_page)
@@ -400,7 +403,7 @@ def run_gui_download(data: dict, destination: Path, progress_callback=None) -> d
         browser = core.BepisBrowser(browser_name, destination, headless=headless)
     except Exception as exc:
         print(f"Browser could not be started.\nError: {exc}")
-        return {"downloaded":0, "skipped":0, "failed_ids":[]}
+        raise RuntimeError(f"Browser could not be started: {exc}") from exc
 
     final_progress = {}
     try:
@@ -419,10 +422,11 @@ def run_gui_download(data: dict, destination: Path, progress_callback=None) -> d
             _emit_progress(
                 progress_callback,
                 phase="ready",
-                item=0,
+                item=session.processed,
                 total_items=len(items),
                 downloaded=0,
                 skipped=session.skipped,
+                processed=session.processed,
             )
             for index, item in enumerate(missing, 1):
                 status = session.process_direct_id(browser, item, page_delay)
@@ -433,6 +437,7 @@ def run_gui_download(data: dict, destination: Path, progress_callback=None) -> d
                     total_items=len(items),
                     downloaded=session.downloaded,
                     skipped=session.skipped,
+                    processed=session.processed,
                 )
                 session.wait_after_item(index < len(missing), status)
 
@@ -454,6 +459,7 @@ def run_gui_download(data: dict, destination: Path, progress_callback=None) -> d
             )
     except Exception as exc:
         print(f"\nUnexpected downloader error: {exc}")
+        raise
     finally:
         if headless or str(config.get("close_browser_after_download", "0")).strip() == "1":
             browser.close()
@@ -467,6 +473,7 @@ def run_gui_download(data: dict, destination: Path, progress_callback=None) -> d
         downloaded=result["downloaded"],
         skipped=result["skipped"],
         failed=len(result["failed_ids"]),
+        processed=session.processed,
         **(final_progress or {}),
     )
 

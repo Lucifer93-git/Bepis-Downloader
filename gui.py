@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -13,12 +15,12 @@ import time
 import webbrowser
 import zipfile
 from pathlib import Path
-from tkinter import Menu, PhotoImage, filedialog, messagebox
+from tkinter import Canvas, Menu, PhotoImage, filedialog, messagebox
 
 import customtkinter as ctk
 import certifi
 import requests
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageOps, ImageTk
 
 from download import (
     load_config,
@@ -32,7 +34,8 @@ from download import (
 from gui_backend import APP_VERSION, prepare_destination, run_gui_download
 
 REPO_URL = "https://github.com/Lucifer93-git/Bepis-Downloader"
-REMOTE_VERSION = "https://raw.githubusercontent.com/Lucifer93-git/Bepis-Downloader/main/version.txt"
+UPDATE_BRANCH = "main"
+REMOTE_VERSION = f"https://raw.githubusercontent.com/Lucifer93-git/Bepis-Downloader/{UPDATE_BRANCH}/version.txt"
 RELEASE_API = "https://api.github.com/repos/Lucifer93-git/Bepis-Downloader/releases/tags/{tag}"
 
 ctk.set_appearance_mode("dark")
@@ -129,6 +132,15 @@ class BepisApp(ctk.CTk):
         self.job_status_label = None
         self.job_progress_label = None
         self.open_folder_button = None
+        self.copy_failed_button = None
+        self.export_failed_button = None
+        self.last_failed_ids = []
+        self.job_progress_bar = None
+        self.job_percent_label = None
+        self.console_frame = None
+        self.console_body = None
+        self.details_button = None
+        self.details_visible = False
 
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(1, weight=1)
@@ -151,7 +163,19 @@ class BepisApp(ctk.CTk):
         if not (is_text or is_entry):
             return
 
-        menu = Menu(self, tearoff=0)
+        menu = Menu(
+            self,
+            tearoff=0,
+            background="#101b2e",
+            foreground="#e9f0ff",
+            activebackground="#2f8cff",
+            activeforeground="#ffffff",
+            disabledforeground="#71809b",
+            selectcolor="#2f8cff",
+            borderwidth=1,
+            relief="flat",
+            font=("Segoe UI", 10),
+        )
 
         # The log console should stay copy-oriented; editable fields get the
         # normal Cut/Copy/Paste actions.
@@ -217,79 +241,64 @@ class BepisApp(ctk.CTk):
         self.log_queue.put(log_text)
 
     def _build_header(self):
-        """Build the top banner; gracefully falls back to the plain header."""
+        """Render the artwork and branding on a single canvas, without label boxes."""
         header = ctk.CTkFrame(self, height=126, corner_radius=0, fg_color="#0d1a32")
         header.grid(row=0, column=0, columnspan=2, sticky="nsew")
         header.grid_propagate(False)
 
-        banner_path = _asset_path("assets/banner.jpg")
         try:
-            banner = Image.open(banner_path) if banner_path.exists() else _fallback_banner_image()
+            with Image.open(_asset_path("assets/banner.jpg")) as source:
+                banner = ImageOps.exif_transpose(source).convert("RGB")
         except Exception:
-            banner = _fallback_banner_image()
-
-        self.header_banner_image = ctk.CTkImage(
-            light_image=banner,
-            dark_image=banner,
-            size=(1380, 126),
-        )
-        ctk.CTkLabel(
-            header,
-            text="",
-            image=self.header_banner_image,
-            fg_color="transparent",
-        ).place(x=0, y=0, relwidth=1, relheight=1)
-
-        # Keep the title/logo layout over the banner itself. The custom banner
-        # already includes a dark left-side fade for readability, so a solid
-        # panel here would hide the artwork.
-        title_panel = ctk.CTkFrame(
-            header,
-            width=610,
-            height=126,
-            corner_radius=0,
-            fg_color="transparent",
-        )
-        title_panel.place(x=0, y=0)
-        title_panel.grid_propagate(False)
-        title_panel.grid_columnconfigure(1, weight=1)
-
-        # BepisDB face/logo at the left, matching the Windows app icon.
+            banner = _fallback_banner_image().convert("RGB")
         try:
-            logo = Image.open(_asset_path("assets/app-icon.png"))
-            self.header_logo_image = ctk.CTkImage(
-                light_image=logo,
-                dark_image=logo,
-                size=(64, 64),
+            with Image.open(_asset_path("assets/app-icon.png")) as source:
+                logo = source.convert("RGBA")
+        except Exception:
+            logo = None
+
+        canvas = Canvas(header, background="#0d1a32", highlightthickness=0, borderwidth=0)
+        canvas.place(x=0, y=0, relwidth=1, relheight=1)
+
+        def render(event):
+            w, h = event.width, event.height
+            if w < 2 or h < 2:
+                return
+            scale = h / 126
+            # Preserve aspect ratio; crop only overflow to cover the header.
+            image = ImageOps.fit(banner, (w, h), method=Image.Resampling.LANCZOS)
+            # The title area is dark enough to read, with a continuous soft fade.
+            fade_width = min(w, max(int(720 * scale), int(w * .48)))
+            mask = Image.new("L", (w, 1))
+            mask.putdata([
+                round(242 * (1 - min(1.0, x / max(1, fade_width))) ** 0.65)
+                for x in range(w)
+            ])
+            mask = mask.resize((w, h))
+            image = Image.composite(Image.new("RGB", (w, h), "#0a1528"), image, mask)
+            if logo is not None:
+                size = max(1, round(64 * scale))
+                icon = ImageOps.contain(logo, (size, size), Image.Resampling.LANCZOS)
+                image.paste(icon, (round(28 * scale), round(31 * scale)), icon)
+            self.header_banner_photo = ImageTk.PhotoImage(image)
+            canvas.delete("all")
+            canvas.create_image(0, 0, anchor="nw", image=self.header_banner_photo)
+            if logo is None:
+                canvas.create_text(round(60 * scale), h // 2, text="B",
+                                   fill="#d8875d", font=("Segoe UI", -round(34 * scale), "bold"))
+            canvas.create_text(
+                round(110 * scale), round(24 * scale), anchor="nw",
+                text="BepisDB Downloader", fill=TEXT,
+                font=("Segoe UI", -max(1, round(35 * scale)), "bold"),
             )
-            ctk.CTkLabel(
-                title_panel,
-                text="",
-                image=self.header_logo_image,
-                fg_color="transparent",
-            ).grid(row=0, column=0, rowspan=2, padx=(28, 18), pady=22)
-        except Exception:
-            self.header_logo_image = None
-            ctk.CTkLabel(
-                title_panel,
-                text="B",
-                font=ctk.CTkFont(size=34, weight="bold"),
-                text_color="#d8875d",
-            ).grid(row=0, column=0, rowspan=2, padx=(34, 18), pady=22)
+            canvas.create_text(
+                round(110 * scale), round(78 * scale), anchor="nw",
+                text=f"{APP_VERSION}   •   Updated by LuC!f3r", fill="#9db8ff",
+                font=("Segoe UI", -max(1, round(16 * scale))),
+            )
 
-        ctk.CTkLabel(
-            title_panel,
-            text="BepisDB Downloader",
-            font=ctk.CTkFont(size=35, weight="bold"),
-            text_color=TEXT,
-        ).grid(row=0, column=1, sticky="sw", pady=(24, 0))
+        canvas.bind("<Configure>", render)
 
-        ctk.CTkLabel(
-            title_panel,
-            text=f"{APP_VERSION}   •   Updated by LuC!f3r",
-            font=ctk.CTkFont(size=16),
-            text_color="#9db8ff",
-        ).grid(row=1, column=1, sticky="nw", pady=(2, 20))
 
     def _build_sidebar(self):
         self.sidebar = ctk.CTkFrame(self, width=235, corner_radius=0, fg_color="#0b1423")
@@ -364,42 +373,153 @@ class BepisApp(ctk.CTk):
         self._make_console(wrap)
 
     def _make_console(self, parent):
-        frame = ctk.CTkFrame(parent, fg_color=PANEL2, border_width=1, border_color=BORDER, corner_radius=12)
-        frame.pack(fill="both", expand=True, padx=34, pady=(18, 28))
-        self.console = ctk.CTkTextbox(frame, fg_color="#07101d", text_color="#d7e5ff", font=("Consolas", 13), wrap="word")
-        self.console.pack(fill="both", expand=True, padx=12, pady=12)
-        self.console.insert("end", f"BepisDB Downloader {APP_VERSION}\nOriginal project by 0AwsD0 | Updated by LuC!f3r\nReady.\n")
+        frame = ctk.CTkFrame(
+            parent, fg_color=PANEL2, border_width=1,
+            border_color=BORDER, corner_radius=12,
+        )
+        frame.pack(fill="x", padx=34, pady=(12, 28))
+        self.console_frame = frame
+        self.details_visible = False
+
+        header = ctk.CTkFrame(frame, fg_color="transparent")
+        header.pack(fill="x", padx=12, pady=10)
+
+        self.details_button = ctk.CTkButton(
+            header,
+            text="Show Details",
+            width=130,
+            fg_color="#1b2a42",
+            hover_color="#263a5b",
+            command=self._toggle_details,
+        )
+        self.details_button.pack(side="left")
+
+        ctk.CTkLabel(
+            header,
+            text="Raw downloader output",
+            text_color=MUTED,
+            font=ctk.CTkFont(size=13),
+        ).pack(side="left", padx=12)
+
+        self.console_body = ctk.CTkFrame(frame, fg_color="transparent")
+        self.console = ctk.CTkTextbox(
+            self.console_body,
+            height=220,
+            fg_color="#07101d",
+            text_color="#d7e5ff",
+            font=("Consolas", 13),
+            wrap="word",
+        )
+        self.console.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        self.console.insert(
+            "end",
+            f"BepisDB Downloader {APP_VERSION}\n"
+            "Original project by 0AwsD0 | Updated by LuC!f3r\n"
+            "Ready.\n",
+        )
         return frame
 
+    def _toggle_details(self):
+        try:
+            if not self.console_body or not self.console_body.winfo_exists():
+                return
+            self.details_visible = not self.details_visible
+            if self.details_visible:
+                self.console_body.pack(fill="both", expand=True)
+                if self.details_button and self.details_button.winfo_exists():
+                    self.details_button.configure(text="Hide Details")
+            else:
+                self.console_body.pack_forget()
+                if self.details_button and self.details_button.winfo_exists():
+                    self.details_button.configure(text="Show Details")
+        except Exception:
+            pass
+
+    def _clear_console_for_new_job(self):
+        try:
+            if hasattr(self, "console") and self.console.winfo_exists():
+                self.console.delete("1.0", "end")
+                self.console.insert(
+                    "end",
+                    f"BepisDB Downloader {APP_VERSION}\n"
+                    "Original project by 0AwsD0 | Updated by LuC!f3r\n"
+                    "Starting new download...\n\n",
+                )
+        except Exception:
+            pass
+
     def _make_job_status(self, parent):
-        """Reusable download status strip; later this can move into the queue page."""
+        """Reusable download status strip with percentage progress."""
         frame = ctk.CTkFrame(
             parent, fg_color=PANEL, border_width=1, border_color=BLUE, corner_radius=12
         )
         frame.pack(fill="x", padx=34, pady=(14, 0))
 
+        top = ctk.CTkFrame(frame, fg_color="transparent")
+        top.pack(fill="x")
+
         self.job_status_label = ctk.CTkLabel(
-            frame, text="● Ready", text_color="#86e6b5",
+            top, text="● Ready", text_color="#86e6b5",
             font=ctk.CTkFont(size=15, weight="bold"),
         )
-        self.job_status_label.pack(side="left", padx=(22, 30), pady=14)
+        self.job_status_label.pack(side="left", padx=(22, 18), pady=(12, 8))
 
         self.job_progress_label = ctk.CTkLabel(
-            frame,
+            top,
             text="Page: 0 / ?     Downloaded: 0     Skipped: 0",
             text_color=TEXT,
             font=ctk.CTkFont(size=15, weight="bold"),
         )
-        self.job_progress_label.pack(side="left", padx=16, pady=14)
+        self.job_progress_label.pack(side="left", padx=12, pady=(12, 8))
 
         self.open_folder_button = ctk.CTkButton(
-            frame,
+            top,
             text="Open Download Folder",
             width=180,
             state="disabled",
             command=self._open_job_folder,
         )
-        self.open_folder_button.pack(side="right", padx=18, pady=10)
+        self.open_folder_button.pack(side="right", padx=(8,18), pady=(10, 6))
+
+        self.export_failed_button = ctk.CTkButton(
+            top,
+            text="Export Failed IDs",
+            width=135,
+            state="disabled",
+            command=self._export_failed_ids,
+        )
+        self.export_failed_button.pack(side="right", padx=4, pady=(10, 6))
+
+        self.copy_failed_button = ctk.CTkButton(
+            top,
+            text="Copy Failed IDs",
+            width=135,
+            state="disabled",
+            command=self._copy_failed_ids,
+        )
+        self.copy_failed_button.pack(side="right", padx=4, pady=(10, 6))
+
+        progress_row = ctk.CTkFrame(frame, fg_color="transparent")
+        progress_row.pack(fill="x", padx=22, pady=(0, 12))
+
+        self.job_progress_bar = ctk.CTkProgressBar(
+            progress_row,
+            height=12,
+            corner_radius=6,
+            progress_color=BLUE,
+        )
+        self.job_progress_bar.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        self.job_progress_bar.set(0)
+
+        self.job_percent_label = ctk.CTkLabel(
+            progress_row,
+            text="0%",
+            width=48,
+            text_color="#8fb6ff",
+            font=ctk.CTkFont(size=14, weight="bold"),
+        )
+        self.job_percent_label.pack(side="right")
+
         return frame
 
     def _open_job_folder(self):
@@ -419,6 +539,98 @@ class BepisApp(ctk.CTk):
         except Exception as exc:
             messagebox.showerror("Open folder failed", str(exc))
 
+    def _set_failed_ids(self, failed_ids):
+        self.last_failed_ids = [str(value) for value in (failed_ids or []) if str(value).strip()]
+        state = "normal" if self.last_failed_ids else "disabled"
+        for button in (self.copy_failed_button, self.export_failed_button):
+            try:
+                if button and button.winfo_exists():
+                    button.configure(state=state)
+            except Exception:
+                pass
+
+    def _copy_failed_ids(self):
+        if not self.last_failed_ids:
+            return
+        text = ", ".join(self.last_failed_ids)
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.update_idletasks()
+            messagebox.showinfo("Failed IDs", f"Copied {len(self.last_failed_ids)} failed ID(s) to the clipboard.")
+        except Exception as exc:
+            messagebox.showerror("Copy failed", str(exc))
+
+    def _export_failed_ids(self):
+        if not self.last_failed_ids:
+            return
+        path = filedialog.asksaveasfilename(
+            title="Export failed IDs",
+            defaultextension=".txt",
+            filetypes=[("Text files", "*.txt"), ("All files", "*.*")],
+            initialfile="bepis-failed-ids.txt",
+        )
+        if not path:
+            return
+        try:
+            Path(path).write_text("\n".join(self.last_failed_ids) + "\n", encoding="utf-8")
+            messagebox.showinfo("Failed IDs", f"Exported {len(self.last_failed_ids)} failed ID(s).")
+        except Exception as exc:
+            messagebox.showerror("Export failed", str(exc))
+
+    def _recent_values(self, key):
+        try:
+            raw = load_config().get(key, "[]")
+            values = json.loads(raw)
+            if not isinstance(values, list):
+                return []
+            return [str(value).strip() for value in values if str(value).strip()][:10]
+        except Exception:
+            return []
+
+    def _remember_recent(self, key, value):
+        value = str(value or "").strip()
+        if not value:
+            return
+        values = self._recent_values(key)
+        values = [item for item in values if item.casefold() != value.casefold()]
+        values.insert(0, value)
+        save_config_value(key, json.dumps(values[:10], ensure_ascii=False))
+
+    def _show_finish_notification(self, result):
+        cfg = load_config()
+        if cfg.get("notify_on_complete", "1") != "1" or not sys.platform.startswith("win"):
+            return
+
+        downloaded = int(result.get("downloaded", 0) or 0)
+        skipped = int(result.get("skipped", 0) or 0)
+        failed = len(result.get("failed_ids") or [])
+        body = f"Downloaded: {downloaded}   Skipped: {skipped}   Failed: {failed}"
+
+        # Windows toast without an extra dependency. If Windows blocks the toast
+        # for any reason, fall back to the normal app notification sound.
+        ps = (
+            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; "
+            "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; "
+            "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument; "
+            "$xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>BepisDB Downloader</text><text>"
+            + body.replace("&", "and").replace("<", "").replace(">", "")
+            + "</text></binding></visual></toast>'); "
+            "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml); "
+            "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('BepisDB Downloader').Show($toast);"
+        )
+        try:
+            subprocess.Popen(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                close_fds=True,
+            )
+        except Exception:
+            try:
+                self.bell()
+            except Exception:
+                pass
+
     def _set_job_destination(self, destination):
         self.current_job_destination = str(destination) if destination else None
         try:
@@ -435,26 +647,53 @@ class BepisApp(ctk.CTk):
             try:
                 if not self.job_progress_label or not self.job_progress_label.winfo_exists():
                     return
+
                 phase = state.get("phase", "downloading")
                 downloaded = int(state.get("downloaded", 0) or 0)
                 skipped = int(state.get("skipped", 0) or 0)
+                processed = int(state.get("processed", downloaded + skipped) or 0)
 
+                total_for_percent = 0
                 if "total_items" in state:
-                    current = int(state.get("item", 0) or 0)
+                    current = int(state.get("item", processed) or 0)
                     total = int(state.get("total_items", 0) or 0)
-                    progress = f"Items: {current} / {total}     Downloaded: {downloaded}     Skipped: {skipped}"
+                    total_for_percent = total
+                    processed = max(processed, current)
+                    progress = (
+                        f"Items: {current} / {total}     "
+                        f"Downloaded: {downloaded} / {total}     Skipped: {skipped}"
+                    )
                 else:
                     page = int(state.get("page", 0) or 0)
                     total_pages = state.get("total_pages", "?")
-                    progress = f"Page: {page} / {total_pages}     Downloaded: {downloaded}     Skipped: {skipped}"
+                    items_total = int(state.get("items_total", 0) or 0)
+                    total_for_percent = items_total
+                    progress = (
+                        f"Page: {page} / {total_pages}     "
+                        f"Downloaded: {downloaded} / {items_total if phase != 'scanning' else '?'}     Skipped: {skipped}"
+                    )
+
+                if phase == "complete" and (total_for_percent == 0 or processed >= total_for_percent):
+                    percent = 100
+                elif total_for_percent > 0:
+                    percent = max(0, min(100, round((processed / total_for_percent) * 100)))
+                else:
+                    percent = 0
 
                 self.job_progress_label.configure(text=progress)
+
+                if self.job_progress_bar and self.job_progress_bar.winfo_exists():
+                    self.job_progress_bar.set(percent / 100)
+                if self.job_percent_label and self.job_percent_label.winfo_exists():
+                    self.job_percent_label.configure(text=f"{percent}%")
+
                 if self.job_status_label and self.job_status_label.winfo_exists():
                     labels = {
                         "scanning": ("● Scanning...", "#ffd27a"),
                         "ready": ("● Pre-scan complete", "#86e6b5"),
                         "downloading": ("● Downloading...", "#8fb6ff"),
                         "complete": ("● Complete", "#86e6b5"),
+                        "error": ("● Download interrupted", "#ffb36b"),
                     }
                     text, color = labels.get(phase, ("● Working...", "#ffd27a"))
                     self.job_status_label.configure(text=text, text_color=color)
@@ -463,18 +702,22 @@ class BepisApp(ctk.CTk):
                     failed = int(state.get("failed", 0) or 0)
                     if failed:
                         self.job_status_label.configure(
-                            text=f"● Complete with {failed} failed", text_color="#ffb36b"
+                            text=f"● Complete with {failed} failed",
+                            text_color="#ffb36b",
                         )
             except Exception:
                 pass
+
         self.after(0, apply)
 
-    def _destination_fields(self, parent):
+    def _destination_fields(self, parent, game=None):
         row = ctk.CTkFrame(parent, fg_color="transparent")
         row.pack(fill="x", padx=24, pady=8)
         ctk.CTkLabel(row, text="Save location", text_color=TEXT, width=110, anchor="w").pack(side="left")
         cfg = load_config()
-        default_path = cfg.get("default_save_location", "").strip()
+        game_key = "kk_default_folder" if game == "KK" else "ai_hs2_default_folder" if game == "AI_HS2" else ""
+        game_path = cfg.get(game_key, "").strip() if game_key else ""
+        default_path = game_path or cfg.get("default_save_location", "").strip()
         path = ctk.StringVar(
             value=default_path or str(Path.home()/"Downloads")
         )
@@ -511,7 +754,12 @@ class BepisApp(ctk.CTk):
         row = ctk.CTkFrame(panel, fg_color="transparent")
         row.pack(fill="x", padx=24, pady=(22,8))
         ctk.CTkLabel(row, text="User Page URL", text_color=TEXT, width=110, anchor="w").pack(side="left")
-        ctk.CTkEntry(row, textvariable=url, placeholder_text="https://db.bepis.moe/user/27373").pack(side="left", fill="x", expand=True, padx=8)
+        recent_users = self._recent_values("recent_user_urls")
+        ctk.CTkComboBox(
+            row,
+            variable=url,
+            values=recent_users or [""],
+        ).pack(side="left", fill="x", expand=True, padx=8)
 
         hidden = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(panel, text="Show hidden cards", variable=hidden).pack(anchor="w", padx=142, pady=8)
@@ -571,7 +819,7 @@ class BepisApp(ctk.CTk):
         ctk.CTkLabel(row, text="IDs", width=110, anchor="w").pack(side="left")
         ctk.CTkEntry(row, textvariable=ids, placeholder_text="1234,1236,1240-1245").pack(side="left", fill="x", expand=True, padx=8)
 
-        base, folder = self._destination_fields(tab)
+        base, folder = self._destination_fields(tab, game)
         ctk.CTkButton(
             tab, text="Start Download", height=44,
             command=lambda: self._start_ids(game,kind,ids.get(),base.get(),folder.get())
@@ -588,12 +836,19 @@ class BepisApp(ctk.CTk):
             row=ctk.CTkFrame(tab,fg_color="transparent")
             row.pack(fill="x",padx=18,pady=5)
             ctk.CTkLabel(row,text=title,width=110,anchor="w").pack(side="left")
-            ctk.CTkEntry(row,textvariable=vars[key]).pack(side="left",fill="x",expand=True,padx=8)
+            if key == "url":
+                ctk.CTkComboBox(
+                    row,
+                    variable=vars[key],
+                    values=self._recent_values("recent_search_urls") or [""],
+                ).pack(side="left",fill="x",expand=True,padx=8)
+            else:
+                ctk.CTkEntry(row,textvariable=vars[key]).pack(side="left",fill="x",expand=True,padx=8)
 
         hidden=ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(tab,text="Show hidden cards",variable=hidden).pack(anchor="w",padx=136,pady=8)
         pages=self._page_fields(tab)
-        base,folder=self._destination_fields(tab)
+        base,folder=self._destination_fields(tab, game)
         ctk.CTkButton(
             tab,text="Start Download",height=44,
             command=lambda:self._start_search(game,vars,hidden.get(),pages.get(),base.get(),folder.get())
@@ -613,6 +868,9 @@ class BepisApp(ctk.CTk):
         delay=ctk.StringVar(value=cfg.get("website_load_interval","5"))
         close=ctk.BooleanVar(value=cfg.get("close_browser_after_download","0")=="1")
         browser_mode=ctk.StringVar(value=cfg.get("browser_mode","visible"))
+        notify=ctk.BooleanVar(value=cfg.get("notify_on_complete","1")=="1")
+        kk_default=ctk.StringVar(value=cfg.get("kk_default_folder",""))
+        ai_default=ctk.StringVar(value=cfg.get("ai_hs2_default_folder",""))
 
         row=ctk.CTkFrame(panel,fg_color="transparent")
         row.pack(fill="x",padx=24,pady=12)
@@ -651,12 +909,29 @@ class BepisApp(ctk.CTk):
             command=lambda:self._browse(default_save),
         ).pack(side="left")
 
-        ctk.CTkCheckBox(panel,text="Close browser after download",variable=close).pack(anchor="w",padx=184,pady=10)
+        for label, variable in (
+            ("Koikatsu default folder", kk_default),
+            ("AI / HS2 default folder", ai_default),
+        ):
+            row=ctk.CTkFrame(panel,fg_color="transparent")
+            row.pack(fill="x",padx=24,pady=12)
+            ctk.CTkLabel(row,text=label,width=160,anchor="w").pack(side="left")
+            ctk.CTkEntry(row,textvariable=variable).pack(side="left",fill="x",expand=True,padx=(0,8))
+            ctk.CTkButton(
+                row,
+                text="Browse",
+                width=90,
+                command=lambda v=variable:self._browse(v),
+            ).pack(side="left")
+
+        ctk.CTkCheckBox(panel,text="Windows notification when download finishes",variable=notify).pack(anchor="w",padx=184,pady=(8,4))
+        ctk.CTkCheckBox(panel,text="Close browser after download",variable=close).pack(anchor="w",padx=184,pady=4)
         ctk.CTkButton(
             panel,
             text="Save Settings",
             command=lambda:self._save_settings(
-                browser.get(),delay.get(),close.get(),default_save.get(),browser_mode.get()
+                browser.get(),delay.get(),close.get(),default_save.get(),browser_mode.get(),
+                notify.get(),kk_default.get(),ai_default.get()
             ),
         ).pack(anchor="w",padx=184,pady=(10,20))
 
@@ -707,6 +982,7 @@ class BepisApp(ctk.CTk):
             start,end=self._parse_pages(pages)
         except ValueError as exc:
             return messagebox.showerror("Invalid pages",str(exc))
+        self._remember_recent("recent_user_urls", norm)
         self._run_async({
             "mode":"user",
             "url":norm,
@@ -743,6 +1019,7 @@ class BepisApp(ctk.CTk):
             if not ok:
                 return messagebox.showerror("Invalid URL",msg)
             url=norm
+            self._remember_recent("recent_search_urls", norm)
 
         try:
             gender=normalize_gender(vars["gender"].get().strip())
@@ -771,6 +1048,14 @@ class BepisApp(ctk.CTk):
         if self.worker and self.worker.is_alive():
             return messagebox.showinfo("Download running","A download is already running.")
 
+        self._set_failed_ids([])
+        self._set_job_destination(None)
+        while True:
+            try:
+                self.log_queue.get_nowait()
+            except queue.Empty:
+                break
+        self._clear_console_for_new_job()
         self.status.configure(text="● Working...",text_color="#ffd27a")
         try:
             if self.job_status_label and self.job_status_label.winfo_exists():
@@ -780,6 +1065,10 @@ class BepisApp(ctk.CTk):
                     self.job_progress_label.configure(text="Items: 0 / ?     Downloaded: 0     Skipped: 0")
                 else:
                     self.job_progress_label.configure(text="Page: 0 / ?     Downloaded: 0     Skipped: 0")
+            if self.job_progress_bar and self.job_progress_bar.winfo_exists():
+                self.job_progress_bar.set(0)
+            if self.job_percent_label and self.job_percent_label.winfo_exists():
+                self.job_percent_label.configure(text="0%")
         except Exception:
             pass
 
@@ -793,11 +1082,14 @@ class BepisApp(ctk.CTk):
                     print("\nFinished.")
                     print(f"Downloaded: {result.get('downloaded',0)}")
                     print(f"Skipped existing: {result.get('skipped',0)}")
-                    if result.get('failed_ids'):
-                        print("Failed: "+", ".join(result['failed_ids']))
+                    failed_ids = result.get('failed_ids') or []
+                    self.after(0, lambda ids=list(failed_ids): self._set_failed_ids(ids))
+                    self.after(0, lambda r=dict(result): self._show_finish_notification(r))
+                    if failed_ids:
+                        print("Failed: "+", ".join(failed_ids))
             except Exception as exc:
                 self.log_queue.put(f"\nError: {exc}\n")
-                self._job_progress({"phase":"complete","downloaded":0,"skipped":0,"failed":1})
+                self._job_progress({"phase":"error","downloaded":0,"skipped":0,"failed":1})
             finally:
                 self.after(0,lambda:self.status.configure(text="● Ready",text_color="#8fb6ff"))
 
@@ -815,7 +1107,10 @@ class BepisApp(ctk.CTk):
             pass
         self.after(80,self._drain_log)
 
-    def _save_settings(self,browser,delay,close,default_save="",browser_mode="visible"):
+    def _save_settings(
+        self,browser,delay,close,default_save="",browser_mode="visible",
+        notify=True,kk_default="",ai_default=""
+    ):
         try:
             value=int(delay)
             if value<5:
@@ -827,6 +1122,9 @@ class BepisApp(ctk.CTk):
         save_config_value("website_load_interval",str(value))
         save_config_value("close_browser_after_download","1" if close else "0")
         save_config_value("default_save_location",default_save.strip())
+        save_config_value("notify_on_complete","1" if notify else "0")
+        save_config_value("kk_default_folder",kk_default.strip())
+        save_config_value("ai_hs2_default_folder",ai_default.strip())
         browser_mode = "headless" if str(browser_mode).strip().casefold() == "headless" else "visible"
         save_config_value("browser_mode",browser_mode)
         mode_label = "Headless" if browser_mode == "headless" else "Visible"
@@ -873,14 +1171,12 @@ class BepisApp(ctk.CTk):
         raise RuntimeError(str(primary_error) if primary_error else "Update check failed.")
 
     def _release_tag_for_version(self, version):
-        """Convert 2026.10.26-r34 to the GitHub release tag r34."""
+        """Convert app versions to release tags, including prereleases."""
         value = str(version or "").strip()
-        if "-" not in value:
-            raise ValueError(f"Invalid version: {value}")
-        tag = value.rsplit("-", 1)[-1].strip()
-        if not tag.lower().startswith("r"):
+        match = re.search(r"-(r\d+(?:-[A-Za-z0-9._-]+)?)$", value, re.IGNORECASE)
+        if not match:
             raise ValueError(f"Invalid release tag in version: {value}")
-        return tag
+        return match.group(1)
 
     def _release_info(self, version):
         """Return the matching GitHub release and its Windows ZIP asset."""
@@ -1215,10 +1511,10 @@ class BepisApp(ctk.CTk):
             except Exception as exc:
                 self.after(
                     0,
-                    lambda: messagebox.showerror(
+                    lambda error=str(exc): messagebox.showerror(
                         "Update check",
                         "Could not check GitHub.\n\n"
-                        f"{exc}\n\n"
+                        f"{error}\n\n"
                         "You can still use the downloader normally.",
                     ),
                 )

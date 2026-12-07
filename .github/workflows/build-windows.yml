@@ -2,8 +2,8 @@ name: Build Windows EXE
 
 on:
   push:
-    branches:
-      - '**'
+    branches-ignore:
+      - main-v2-rust-rewrite
     tags:
       - 'r*'
   workflow_dispatch:

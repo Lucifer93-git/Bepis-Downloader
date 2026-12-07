@@ -1,0 +1,73 @@
+use crate::{browser::Browser,model::*};
+use anyhow::{anyhow,bail,Result};
+use serde_json::{Value,json};
+use std::{collections::{HashSet,HashMap},path::{Path,PathBuf},sync::mpsc::Sender,time::{Duration,Instant,SystemTime},thread};
+#[derive(Clone,Default)]
+pub struct Progress{pub phase:String,pub page:u32,pub pages:u32,pub total:usize,pub done:usize,pub downloaded:usize,pub skipped:usize,pub failed:Vec<String>}
+pub enum Event{Log(String),Progress(Progress),Finished(Result<Progress,String>)}
+fn log(tx:&Sender<Event>,s:impl Into<String>){let _=tx.send(Event::Log(s.into()));}
+fn emit(tx:&Sender<Event>,p:&Progress){let _=tx.send(Event::Progress(p.clone()));}
+const ROWS:&str=r#"return Array.from(document.querySelectorAll("a[href*='/view/']")).map(a=>{let m=a.href.match(/\/(koikatsu|aishoujo|kkscenes|kkclothing|aiscenes)\/view\/(\d+)/i);if(!m)return null;let e=a;for(let i=0;e&&i<8;i++,e=e.parentElement){if(e.querySelector("a.btn,button,a[download],a[href*='/download/']"))break;}return {route:m[1].toLowerCase(),id:m[2],element:e||a.parentElement};}).filter(Boolean);"#;
+fn rows(b:&Browser)->Result<Vec<(Item,Value)>>{let v=b.script(ROWS,vec![])?;let mut seen=HashSet::new();Ok(v.as_array().ok_or_else(||anyhow!("Invalid listing response"))?.iter().filter_map(|r|{let i=Item{route:r["route"].as_str()?.into(),id:r["id"].as_str()?.parse().ok()?};seen.insert(i.clone()).then(||(i,r["element"].clone()))}).collect())}
+fn last_page(b:&Browser,page:u32,count:usize)->Result<u32>{let v=b.script(r#"let p=0;for(let e of document.querySelectorAll('a,button')){let m=(e.href||'').match(/[?&]page=(\d+)/);if(m)p=Math.max(p,+m[1]);let t=e.innerText.trim();if(/^\d+$/.test(t)&&e.closest('.pagination,.pager,[class*=pagination]'))p=Math.max(p,+t);}let m=document.body.innerText.match(/([\d,]+)\s+(?:cards?|scenes?|results?|items?)\s+found/i);if(m)p=Math.max(p,Math.ceil(+m[1].replace(/,/g,'')/24));return p;"#,vec![])?;let n=v.as_u64().unwrap_or(0).min(100000) as u32;Ok(n.max(page).max(if count>=24{page.saturating_add(1)}else{page}))}
+fn png_index(path:&Path)->HashSet<String>{walkdir::WalkDir::new(path).into_iter().filter_map(|e|e.ok()).filter(|x|x.file_type().is_file()).filter_map(|x|x.file_name().to_str().map(str::to_lowercase)).filter(|n|n.ends_with(".png")).collect()}
+type Snapshot=HashMap<PathBuf,(u64,SystemTime)>;
+fn snapshot(dir:&Path)->Snapshot{std::fs::read_dir(dir).into_iter().flatten().filter_map(|e|{let e=e.ok()?;let m=e.metadata().ok()?;m.is_file().then(|| (e.path(),(m.len(),m.modified().unwrap_or(SystemTime::UNIX_EPOCH))))}).collect()}
+fn temp(p:&Path)->bool{matches!(p.extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),"part"|"crdownload"|"tmp"|"download")}
+fn download(b:&Browser,dir:&Path,element:Option<Value>,item:&Item)->Result<()>{
+ let before=snapshot(dir);
+ if let Some(e)=element.clone(){b.script("arguments[0].scrollIntoView({block:'center'});",vec![e.clone()])?;b.hover(e)?;}
+ let control=b.script(r#"let root=arguments[0]||document;return Array.from(root.querySelectorAll('a,button,[download]')).find(e=>e.getClientRects().length&&!e.disabled&&(/download/i.test((e.innerText||'')+' '+(e.title||'')+' '+(e.getAttribute('aria-label')||''))||e.hasAttribute('download')||/\/download\//i.test(e.href||'')))||null;"#,vec![element.unwrap_or(Value::Null)])?;
+ if control.is_null(){bail!("No visible Download control");}
+ b.script("arguments[0].scrollIntoView({block:'center'});",vec![control.clone()])?;
+ if b.click(&control).is_err(){b.script("arguments[0].click();",vec![control])?;}
+ let start=Instant::now();let mut last=start;let mut prev=before.clone();let mut seen=HashSet::new();
+ loop{thread::sleep(Duration::from_millis(500));let now=snapshot(dir);let changed:Vec<_>=now.iter().filter(|(p,s)|before.get(*p)!=Some(*s)).collect();
+ for (p,s) in &changed{seen.insert((*p).clone());if prev.get(*p)!=Some(*s){last=Instant::now();}}
+ if !changed.iter().any(|(p,_)|temp(p)){for (p,(size,_)) in &changed{if *size>8&&p.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case(&item.filename())){use std::io::Read;let mut sig=[0;8];if std::fs::File::open(p)?.read_exact(&mut sig).is_ok()&&sig==[137,80,78,71,13,10,26,10]{return Ok(());}}}}
+ prev=now;if last.elapsed()>=Duration::from_secs(180)||start.elapsed()>=Duration::from_secs(900){break;}
+ }
+ // Do not remove unrelated or still-active browser files.
+ bail!("Expected PNG did not finish; inspect any partial files in the destination")
+}
+pub fn run(job:Job,tx:&Sender<Event>)->Result<Progress>{
+ std::fs::create_dir_all(&job.destination)?;let dest=job.destination.canonicalize()?;let dest=PathBuf::from(dest.to_string_lossy().trim_start_matches(r"\\?\"));
+ let mut p=Progress{phase:"Preparing".into(),..Default::default()};emit(tx,&p);
+ let mut existing=png_index(&dest);let b=Browser::start(&job.settings,&dest)?;
+ let delay=job.settings.website_load_interval.max(5);
+ let mut plan:Vec<(u32,Item)>=vec![];
+ match &job.source{
+ Source::Ids(items)=>plan.extend(items.iter().cloned().map(|i|(0,i))),
+ Source::Listing{url,user,hidden,start,end,types}=>{
+ let mut page=*start;let mut seen=HashSet::new();let mut previous=vec![];loop{
+ b.open(page_url(url.clone(),*user,*hidden,page).as_str(),delay)?;
+ let r=rows(&b)?;let signature:Vec<_>=r.iter().map(|(i,_)|i.clone()).collect();if signature.is_empty()||signature==previous{break;}previous=signature;
+ let n=last_page(&b,page,r.len())?;let limit=end.map_or(n,|e|e.min(n));p.phase="Scanning".into();p.page=page;p.pages=limit;
+ for (i,_) in r{if types[i.category()]&&seen.insert(i.clone()){plan.push((page,i));}}
+ p.total=plan.len();emit(tx,&p);log(tx,format!("Scanned page {page}: {} selected so far",plan.len()));
+ if page>=limit||page>=100000{break;}page+=1;
+ }}
+ }
+ p.total=plan.len();let mut missing=vec![];
+ for (page,i) in plan{if existing.contains(&i.filename().to_lowercase()){p.skipped+=1;p.done+=1;log(tx,format!("{}: Already exists",i.id));}else{missing.push((page,i));}}
+ p.phase="Downloading".into();emit(tx,&p);
+ let mut active_page=0;let mut page_rows=vec![];
+ for (index,(page,i)) in missing.iter().enumerate(){
+ let result=(||->Result<()>{
+ if existing.contains(&i.filename().to_lowercase()){return Ok(());}
+ let element=match &job.source{
+ Source::Ids(_)=>{b.open(&i.url(),delay)?;None},
+ Source::Listing{url,user,hidden,..}=>{if active_page!=*page{b.open(page_url(url.clone(),*user,*hidden,*page).as_str(),delay)?;page_rows=rows(&b)?;active_page=*page;}Some(page_rows.iter().find(|(x,_)|x==i).ok_or_else(||anyhow!("Item no longer on listing"))?.1.clone())}
+ };download(&b,&dest,element,i)
+ })();
+ p.page=*page;p.done+=1;
+ match result{Ok(())=>{p.downloaded+=1;existing.insert(i.filename().to_lowercase());log(tx,format!("{}: Downloaded",i.id));},Err(e)=>{p.failed.push(i.id.to_string());log(tx,format!("{}: Failed: {e:#}",i.id));}}
+ emit(tx,&p);
+ if index+1<missing.len(){let wait=if p.done%10==0{5}else{3};if wait==5{p.phase="Waiting 5 seconds".into();emit(tx,&p);log(tx,"Waiting 5 seconds to avoid overloading the website");}thread::sleep(Duration::from_secs(wait));p.phase="Downloading".into();}
+ }
+ p.phase="Complete".into();emit(tx,&p);
+ if job.settings.browser_mode!="headless"&&!job.settings.close_browser_after_download{b.keep_open();}
+ if job.settings.notify_on_complete{let _=notify_rust::Notification::new().summary("BepisDB Downloader").body(&format!("Downloaded: {} | Skipped: {} | Failed: {}",p.downloaded,p.skipped,p.failed.len())).show();}
+ Ok(p)
+}
+pub fn spawn(job:Job,tx:Sender<Event>){thread::spawn(move||{let result=run(job,&tx).map_err(|e|format!("{e:#}"));let _=tx.send(Event::Finished(result));});}

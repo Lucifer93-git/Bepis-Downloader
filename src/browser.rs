@@ -1,0 +1,39 @@
+use anyhow::{anyhow,bail,Context,Result};
+use reqwest::blocking::Client;
+use serde_json::{json,Value};
+use std::{path::Path,process::{Child,Command,Stdio},time::Duration,thread};
+use crate::model::Settings;
+pub struct Browser{client:Client,base:String,session:String,child:Option<Child>}
+impl Browser{
+ pub fn start(s:&Settings,dest:&Path)->Result<Self>{
+  let exe=match s.browser.as_str(){"firefox"=>"geckodriver","chrome"=>"chromedriver","edge"=>"msedgedriver",_=>bail!("Unsupported browser")};
+  let configured=if s.driver_path.is_empty(){std::env::var_os("BEPIS_DRIVER").map(std::path::PathBuf::from)}else{Some(s.driver_path.clone().into())};
+  let driver=configured.unwrap_or_else(||std::path::PathBuf::from(exe));
+  let port=std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+  let child=Command::new(&driver).arg(format!("--port={port}")).stdout(Stdio::null()).stderr(Stdio::null()).spawn().with_context(||format!("Install a matching {exe} or select its path in Settings"))?;
+  let client=Client::builder().timeout(Duration::from_secs(65)).no_proxy().build()?;
+  let mut b=Self{client,base:format!("http://127.0.0.1:{port}"),session:String::new(),child:Some(child)};
+  let mut ready=false;for _ in 0..50{if b.client.get(format!("{}/status",b.base)).timeout(Duration::from_millis(500)).send().is_ok(){ready=true;break;}thread::sleep(Duration::from_millis(200));}
+  if !ready{bail!("WebDriver did not start");}
+  let dir=dest.to_string_lossy();
+  let head=s.browser_mode=="headless";
+  let caps=match s.browser.as_str(){
+   "firefox"=>json!({"browserName":"firefox","moz:firefoxOptions":{"args":if head{vec!["-headless"]}else{vec![]},"prefs":{"browser.download.folderList":2,"browser.download.dir":dir,"browser.download.useDownloadDir":true,"browser.helperApps.neverAsk.saveToDisk":"image/png;application/octet-stream","dom.webnotifications.enabled":false}}}),
+   n=>{let key=if n=="edge"{"ms:edgeOptions"}else{"goog:chromeOptions"};let mut c=json!({"browserName":if n=="edge"{"MicrosoftEdge"}else{"chrome"}});c[key]=json!({"args":if head{vec!["--headless=new","--window-size=1920,1080","--disable-notifications"]}else{vec!["--disable-notifications"]},"prefs":{"download.default_directory":dir,"download.prompt_for_download":false,"download.directory_upgrade":true}});c}
+  };
+  let v=b.request("POST","/session",Some(json!({"capabilities":{"alwaysMatch":caps}})))?;
+  b.session=v["sessionId"].as_str().ok_or_else(||anyhow!("Missing session ID"))?.into();
+  b.cmd("POST","/timeouts",Some(json!({"pageLoad":45000,"script":30000})))?;Ok(b)
+ }
+ fn request(&self,method:&str,path:&str,body:Option<Value>)->Result<Value>{
+  let mut r=self.client.request(method.parse()?,format!("{}{}",self.base,path));if let Some(body)=body{r=r.json(&body);}
+  let r=r.send()?;let status=r.status();let v:Value=r.json()?;if !status.is_success()||v["value"]["error"].is_string(){bail!("WebDriver: {}",v["value"]["message"]);}Ok(v["value"].clone())
+ }
+ pub fn cmd(&self,m:&str,p:&str,body:Option<Value>)->Result<Value>{self.request(m,&format!("/session/{}{}",self.session,p),body)}
+ pub fn open(&self,url:&str,delay:u64)->Result<()>{self.cmd("POST","/url",Some(json!({"url":url})))?;thread::sleep(Duration::from_secs(delay.max(5)));Ok(())}
+ pub fn script(&self,script:&str,args:Vec<Value>)->Result<Value>{self.cmd("POST","/execute/sync",Some(json!({"script":script,"args":args})))}
+ pub fn hover(&self,element:Value)->Result<()>{self.cmd("POST","/actions",Some(json!({"actions":[{"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"},"actions":[{"type":"pointerMove","duration":250,"origin":element,"x":0,"y":0}]}]})))?;thread::sleep(Duration::from_millis(400));Ok(())}
+ pub fn click(&self,element:&Value)->Result<()>{let id=element["element-6066-11e4-a52e-4f735466cecf"].as_str().ok_or_else(||anyhow!("Missing Download control"))?;self.cmd("POST",&format!("/element/{id}/click"),Some(json!({})))?;Ok(())}
+ pub fn keep_open(mut self){self.child.take();self.session.clear();}
+}
+impl Drop for Browser{fn drop(&mut self){if !self.session.is_empty(){let _=self.cmd("DELETE","",None);}if let Some(mut child)=self.child.take(){let _=child.kill();let _=child.wait();}}}

@@ -13,8 +13,13 @@ fn last_page(b:&Browser,page:u32,count:usize)->Result<u32>{let v=b.script(r#"let
 fn png_index(path:&Path)->HashSet<String>{walkdir::WalkDir::new(path).into_iter().filter_map(|e|e.ok()).filter(|x|x.file_type().is_file()).filter_map(|x|x.file_name().to_str().map(str::to_lowercase)).filter(|n|n.ends_with(".png")).collect()}
 type Snapshot=HashMap<PathBuf,(u64,SystemTime)>;
 fn snapshot(dir:&Path)->Snapshot{std::fs::read_dir(dir).into_iter().flatten().filter_map(|e|{let e=e.ok()?;let m=e.metadata().ok()?;m.is_file().then(|| (e.path(),(m.len(),m.modified().unwrap_or(SystemTime::UNIX_EPOCH))))}).collect()}
+fn valid_png(path:&Path)->bool{
+ use std::io::Read;
+ let Ok(mut f)=std::fs::File::open(path) else{return false;};
+ let mut sig=[0;8];f.read_exact(&mut sig).is_ok()&&sig==[137,80,78,71,13,10,26,10]&&f.metadata().map(|m|m.len()>8).unwrap_or(false)
+}
 fn temp(p:&Path)->bool{matches!(p.extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),"part"|"crdownload"|"tmp"|"download")}
-fn download(b:&Browser,dir:&Path,element:Option<Value>,item:&Item)->Result<()>{
+fn download(b:&Browser,dir:&Path,element:Option<Value>,item:&Item)->Result<PathBuf>{
  let before=snapshot(dir);
  if let Some(e)=element.clone(){b.script("arguments[0].scrollIntoView({block:'center'});",vec![e.clone()])?;b.hover(e)?;}
  let control=b.script(r#"let root=arguments[0]||document;return Array.from(root.querySelectorAll('a,button,[download]')).find(e=>e.getClientRects().length&&!e.disabled&&(/download/i.test((e.innerText||'')+' '+(e.title||'')+' '+(e.getAttribute('aria-label')||''))||e.hasAttribute('download')||/\/download\//i.test(e.href||'')))||null;"#,vec![element.unwrap_or(Value::Null)])?;
@@ -24,7 +29,7 @@ fn download(b:&Browser,dir:&Path,element:Option<Value>,item:&Item)->Result<()>{
  let start=Instant::now();let mut last=start;let mut prev=before.clone();let mut seen=HashSet::new();
  loop{thread::sleep(Duration::from_millis(500));let now=snapshot(dir);let changed:Vec<_>=now.iter().filter(|(p,s)|before.get(*p)!=Some(*s)).collect();
  for (p,s) in &changed{seen.insert((*p).clone());if prev.get(*p)!=Some(*s){last=Instant::now();}}
- if !changed.iter().any(|(p,_)|temp(p)){for (p,(size,_)) in &changed{if *size>8&&p.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case(&item.filename())){use std::io::Read;let mut sig=[0;8];if std::fs::File::open(p)?.read_exact(&mut sig).is_ok()&&sig==[137,80,78,71,13,10,26,10]{return Ok(());}}}}
+ if !changed.iter().any(|(p,_)|temp(p)){for (p,(size,_)) in &changed{if *size>8&&p.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case(&item.filename())){use std::io::Read;let mut sig=[0;8];if std::fs::File::open(p)?.read_exact(&mut sig).is_ok()&&sig==[137,80,78,71,13,10,26,10]{return Ok(p.to_path_buf());}}}}
  prev=now;if last.elapsed()>=Duration::from_secs(180)||start.elapsed()>=Duration::from_secs(900){break;}
  }
  // Do not remove unrelated or still-active browser files.
@@ -33,7 +38,9 @@ fn download(b:&Browser,dir:&Path,element:Option<Value>,item:&Item)->Result<()>{
 pub fn run(job:Job,tx:&Sender<Event>)->Result<Progress>{
  std::fs::create_dir_all(&job.destination)?;let dest=job.destination.canonicalize()?;let dest=PathBuf::from(dest.to_string_lossy().trim_start_matches(r"\\?\"));
  let mut p=Progress{phase:"Preparing".into(),..Default::default()};emit(tx,&p);
- let mut existing=png_index(&dest);let b=Browser::start(&job.settings,&dest)?;
+ let mut existing=png_index(&dest);
+ let staging= tempfile::Builder::new().prefix(".bepis-job-").tempdir_in(&dest)?;
+ let b=Browser::start(&job.settings,staging.path())?;
  let delay=job.settings.website_load_interval.max(5);
  let mut plan:Vec<(u32,Item)>=vec![];
  match &job.source{
@@ -51,22 +58,39 @@ pub fn run(job:Job,tx:&Sender<Event>)->Result<Progress>{
  p.total=plan.len();let mut missing=vec![];
  for (page,i) in plan{if existing.contains(&i.filename().to_lowercase()){p.skipped+=1;p.done+=1;log(tx,format!("{}: Already exists",i.id));}else{missing.push((page,i));}}
  p.phase="Downloading".into();emit(tx,&p);
- let mut active_page=0;let mut page_rows=vec![];
+ let mut active_page=0;let mut page_rows=vec![];let mut completed=vec![];
  for (index,(page,i)) in missing.iter().enumerate(){
- let result=(||->Result<()>{
- if existing.contains(&i.filename().to_lowercase()){return Ok(());}
+ let result=(||->Result<PathBuf>{
+ if existing.contains(&i.filename().to_lowercase()){bail!("Duplicate item in plan");}
  let element=match &job.source{
  Source::Ids(_)=>{b.open(&i.url(),delay)?;None},
  Source::Listing{url,user,hidden,..}=>{if active_page!=*page{b.open(page_url(url.clone(),*user,*hidden,*page).as_str(),delay)?;page_rows=rows(&b)?;active_page=*page;}Some(page_rows.iter().find(|(x,_)|x==i).ok_or_else(||anyhow!("Item no longer on listing"))?.1.clone())}
- };download(&b,&dest,element,i)
+ };download(&b,staging.path(),element,i)
  })();
  p.page=*page;p.done+=1;
- match result{Ok(())=>{p.downloaded+=1;existing.insert(i.filename().to_lowercase());log(tx,format!("{}: Downloaded",i.id));},Err(e)=>{p.failed.push(i.id.to_string());log(tx,format!("{}: Failed: {e:#}",i.id));}}
+ let result=result.and_then(|source|{
+ let target=dest.join(i.filename());
+ // Copy with create_new: never replace a card already saved by the user.
+ use std::io::{Read,Write};
+ let mut input=std::fs::File::open(&source)?;
+ let mut output=std::fs::OpenOptions::new().write(true).create_new(true).open(&target)?;
+ let copied=std::io::copy(&mut input,&mut output).and_then(|_|output.flush());
+ drop(output);
+ if let Err(e)=copied{let _=std::fs::remove_file(&target);return Err(e.into());}
+ if !valid_png(&target){let _=std::fs::remove_file(&target);bail!("Saved PNG failed verification");}
+ let _=std::fs::remove_file(source);
+ Ok(target)
+ });
+ match result{Ok(target)=>{p.downloaded+=1;completed.push((i.id.to_string(),target));existing.insert(i.filename().to_lowercase());log(tx,format!("{}: Downloaded",i.id));},Err(e)=>{p.failed.push(i.id.to_string());log(tx,format!("{}: Failed: {e:#}",i.id));}}
  emit(tx,&p);
  if index+1<missing.len(){let wait=if p.done%10==0{5}else{3};if wait==5{p.phase="Waiting 5 seconds".into();emit(tx,&p);log(tx,"Waiting 5 seconds to avoid overloading the website");}thread::sleep(Duration::from_secs(wait));p.phase="Downloading".into();}
  }
+ for (id,path) in completed{if !valid_png(&path){p.downloaded=p.downloaded.saturating_sub(1);p.failed.push(id);log(tx,format!("Post-download verification failed: {}",path.display()));}}
  p.phase="Complete".into();emit(tx,&p);
- if job.settings.browser_mode!="headless"&&!job.settings.close_browser_after_download{b.keep_open();}
+ if job.settings.browser_mode!="headless"&&!job.settings.close_browser_after_download{
+ // A retained browser may still be writing; preserve its isolated directory.
+ b.keep_open();let path=staging.keep();log(tx,format!("Browser left open; temporary workspace retained: {}",path.display()));
+ }else{drop(b);drop(staging);}
  if job.settings.notify_on_complete{let _=notify_rust::Notification::new().summary("BepisDB Downloader").body(&format!("Downloaded: {} | Skipped: {} | Failed: {}",p.downloaded,p.skipped,p.failed.len())).show();}
  Ok(p)
 }

@@ -1,6 +1,6 @@
 [package]
 name = "bepis-downloader"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 edition = "2021"
 [dependencies]
 eframe = "0.31"
@@ -14,3 +14,5 @@ rfd = "0.15"
 arboard = "3"
 notify-rust = "4"
 anyhow = "1"
+
+tempfile = "3"

@@ -11,10 +11,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Obtain standalone Selenium Manager
+        shell: pwsh
+        run: |
+          python -m pip install selenium==4.35.0
+          $manager = python -c "import pathlib, selenium; print(pathlib.Path(selenium.__file__).parent / 'webdriver' / 'common' / 'windows' / 'selenium-manager.exe')"
+          if (!(Test-Path $manager)) { throw "Selenium Manager missing" }
+          New-Item -ItemType Directory -Force package | Out-Null
+          Copy-Item $manager package/selenium-manager.exe
+          & package/selenium-manager.exe --version
       - run: cargo test
       - run: cargo build --release
+      - name: Stage portable Windows package
+        shell: pwsh
+        run: |
+          Copy-Item target/release/bepis-downloader.exe package/
+          Copy-Item RUST-PARITY.md package/
       - uses: actions/upload-artifact@v4
         with:
           name: BepisDB-Rust-development-Windows
-          path: target/release/bepis-downloader.exe
+          path: package/
           if-no-files-found: error

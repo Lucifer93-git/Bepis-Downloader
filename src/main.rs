@@ -71,7 +71,7 @@ impl eframe::App for App{
  egui::ComboBox::from_label("Browser mode").selected_text(&self.settings.browser_mode).show_ui(ui,|ui|{for v in ["visible","headless"]{ui.selectable_value(&mut self.settings.browser_mode,v.into(),v);}});
  ui.horizontal(|ui|{ui.label("Page load delay (seconds)");ui.add(egui::DragValue::new(&mut self.settings.website_load_interval).range(5..=300));});
  field(ui,"WebDriver executable (optional)",&mut self.settings.driver_path);
- ui.label("Install a matching browser driver on PATH, or select its executable.");
+ ui.label("Automatic driver setup uses bundled Selenium Manager. Optional driver path overrides it.");
  if ui.button("Browse driver").clicked(){if let Some(p)=rfd::FileDialog::new().pick_file(){self.settings.driver_path=p.display().to_string();}}
  folder_field(ui,"Default save location",&mut self.settings.default_save_location);folder_field(ui,"Koikatsu default folder",&mut self.settings.kk_default_folder);folder_field(ui,"AI / HS2 default folder",&mut self.settings.ai_hs2_default_folder);
  ui.checkbox(&mut self.settings.notify_on_complete,"Windows notification when download finishes");ui.checkbox(&mut self.settings.close_browser_after_download,"Close browser after download");if ui.button("Save Settings").clicked(){self.message=match self.settings.save(){Ok(())=>"Settings saved".into(),Err(e)=>e.to_string()};}

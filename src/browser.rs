@@ -3,12 +3,25 @@ use reqwest::blocking::Client;
 use serde_json::{json,Value};
 use std::{path::Path,process::{Child,Command,Stdio},time::Duration,thread};
 use crate::model::Settings;
+// Selenium Manager is a standalone native executable; no Python runtime is needed.
+fn resolve_driver(browser:&str,exe:&str)->Result<std::path::PathBuf>{
+ let bundled=std::env::current_exe()?.parent().ok_or_else(||anyhow!("Missing app directory"))?.join(if cfg!(windows){"selenium-manager.exe"}else{"selenium-manager"});
+ let manager=if bundled.is_file(){bundled}else{std::path::PathBuf::from("selenium-manager")};
+ let result=Command::new(manager).args(["--browser",browser,"--output","json","--avoid-browser-download"]).output();
+ if let Ok(output)=result{
+  if output.status.success(){if let Ok(v)=serde_json::from_slice::<Value>(&output.stdout){
+   if let Some(p)=v["result"]["driver_path"].as_str(){let p=std::path::PathBuf::from(p);if p.is_file(){return Ok(p);}}
+  }}
+ }
+ // Preserve manual PATH setup as a fallback.
+ Ok(std::path::PathBuf::from(exe))
+}
 pub struct Browser{client:Client,base:String,session:String,child:Option<Child>}
 impl Browser{
  pub fn start(s:&Settings,dest:&Path)->Result<Self>{
   let exe=match s.browser.as_str(){"firefox"=>"geckodriver","chrome"=>"chromedriver","edge"=>"msedgedriver",_=>bail!("Unsupported browser")};
   let configured=if s.driver_path.is_empty(){std::env::var_os("BEPIS_DRIVER").map(std::path::PathBuf::from)}else{Some(s.driver_path.clone().into())};
-  let driver=configured.unwrap_or_else(||std::path::PathBuf::from(exe));
+  let driver=match configured{Some(p)=>p,None=>resolve_driver(&s.browser,exe)?};
   let port=std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
   let child=Command::new(&driver).arg(format!("--port={port}")).stdout(Stdio::null()).stderr(Stdio::null()).spawn().with_context(||format!("Install a matching {exe} or select its path in Settings"))?;
   let client=Client::builder().timeout(Duration::from_secs(65)).no_proxy().build()?;

@@ -10,13 +10,13 @@ fn emit(tx:&Sender<Event>,p:&Progress){let _=tx.send(Event::Progress(p.clone()))
 const ROWS:&str=r#"return Array.from(document.querySelectorAll("a[href*='/view/']")).map(a=>{let m=a.href.match(/\/(koikatsu|aishoujo|kkscenes|kkclothing|aiscenes)\/view\/(\d+)/i);if(!m)return null;let e=a;for(let i=0;e&&i<8;i++,e=e.parentElement){if(e.querySelector("a.btn,button,a[download],a[href*='/download/']"))break;}return {route:m[1].toLowerCase(),id:m[2],element:e||a.parentElement};}).filter(Boolean);"#;
 fn rows(b:&Browser)->Result<Vec<(Item,Value)>>{let v=b.script(ROWS,vec![])?;let mut seen=HashSet::new();Ok(v.as_array().ok_or_else(||anyhow!("Invalid listing response"))?.iter().filter_map(|r|{let i=Item{route:r["route"].as_str()?.into(),id:r["id"].as_str()?.parse().ok()?};seen.insert(i.clone()).then(||(i,r["element"].clone()))}).collect())}
 fn last_page(b:&Browser,page:u32,count:usize)->Result<u32>{let v=b.script(r#"let p=0;for(let e of document.querySelectorAll('a,button')){let m=(e.href||'').match(/[?&]page=(\d+)/);if(m)p=Math.max(p,+m[1]);let t=e.innerText.trim();if(/^\d+$/.test(t)&&e.closest('.pagination,.pager,[class*=pagination]'))p=Math.max(p,+t);}let m=document.body.innerText.match(/([\d,]+)\s+(?:cards?|scenes?|results?|items?)\s+found/i);if(m)p=Math.max(p,Math.ceil(+m[1].replace(/,/g,'')/24));return p;"#,vec![])?;let n=v.as_u64().unwrap_or(0).min(100000) as u32;Ok(n.max(page).max(if count>=24{page.saturating_add(1)}else{page}))}
-fn png_index(path:&Path)->HashSet<String>{walkdir::WalkDir::new(path).into_iter().filter_map(|e|e.ok()).filter(|x|x.file_type().is_file()).filter_map(|x|x.file_name().to_str().map(str::to_lowercase)).filter(|n|n.ends_with(".png")).collect()}
+fn png_index(path:&Path)->HashSet<String>{walkdir::WalkDir::new(path).into_iter().filter_entry(|e|!e.file_name().to_string_lossy().starts_with(".bepis-job-")).filter_map(|e|e.ok()).filter(|x|x.file_type().is_file()).filter_map(|x|x.file_name().to_str().map(str::to_lowercase)).filter(|n|n.ends_with(".png")).collect()}
 type Snapshot=HashMap<PathBuf,(u64,SystemTime)>;
 fn snapshot(dir:&Path)->Snapshot{std::fs::read_dir(dir).into_iter().flatten().filter_map(|e|{let e=e.ok()?;let m=e.metadata().ok()?;m.is_file().then(|| (e.path(),(m.len(),m.modified().unwrap_or(SystemTime::UNIX_EPOCH))))}).collect()}
 fn valid_png(path:&Path)->bool{
  use std::io::Read;
  let Ok(mut f)=std::fs::File::open(path) else{return false;};
- let mut sig=[0;8];f.read_exact(&mut sig).is_ok()&&sig==[137,80,78,71,13,10,26,10]&&f.metadata().map(|m|m.len()>8).unwrap_or(false)
+ let mut sig=[0;8];if f.read_exact(&mut sig).is_err()||sig!=[137,80,78,71,13,10,26,10]{return false;} use std::io::{Seek,SeekFrom};let mut end=[0;12];f.seek(SeekFrom::End(-12)).is_ok()&&f.read_exact(&mut end).is_ok()&&end==[0,0,0,0,73,69,78,68,174,66,96,130]
 }
 fn temp(p:&Path)->bool{matches!(p.extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),"part"|"crdownload"|"tmp"|"download")}
 fn download(b:&Browser,dir:&Path,element:Option<Value>,item:&Item)->Result<PathBuf>{
@@ -46,9 +46,9 @@ pub fn run(job:Job,tx:&Sender<Event>)->Result<Progress>{
  match &job.source{
  Source::Ids(items)=>plan.extend(items.iter().cloned().map(|i|(0,i))),
  Source::Listing{url,user,hidden,start,end,types}=>{
- let mut page=*start;let mut seen=HashSet::new();let mut previous=vec![];loop{
+ let mut page=*start;let mut seen=HashSet::new();let mut previous=vec![];let mut signatures=HashSet::new();loop{
  b.open(page_url(url.clone(),*user,*hidden,page).as_str(),delay)?;
- let r=rows(&b)?;let signature:Vec<_>=r.iter().map(|(i,_)|i.clone()).collect();if signature.is_empty()||signature==previous{break;}previous=signature;
+ let r=rows(&b)?;let signature:Vec<_>=r.iter().map(|(i,_)|i.clone()).collect();if signature.is_empty()||signature==previous||!signatures.insert(signature.clone()){break;}previous=signature;
  let n=last_page(&b,page,r.len())?;let limit=end.map_or(n,|e|e.min(n));p.phase="Scanning".into();p.page=page;p.pages=limit;
  for (i,_) in r{if types[i.category()]&&seen.insert(i.clone()){plan.push((page,i));}}
  p.total=plan.len();emit(tx,&p);log(tx,format!("Scanned page {page}: {} selected so far",plan.len()));
@@ -71,13 +71,12 @@ pub fn run(job:Job,tx:&Sender<Event>)->Result<Progress>{
  let result=result.and_then(|source|{
  let target=dest.join(i.filename());
  // Copy with create_new: never replace a card already saved by the user.
- use std::io::{Read,Write};
  let mut input=std::fs::File::open(&source)?;
- let mut output=std::fs::OpenOptions::new().write(true).create_new(true).open(&target)?;
- let copied=std::io::copy(&mut input,&mut output).and_then(|_|output.flush());
- drop(output);
- if let Err(e)=copied{let _=std::fs::remove_file(&target);return Err(e.into());}
- if !valid_png(&target){let _=std::fs::remove_file(&target);bail!("Saved PNG failed verification");}
+ let mut output=tempfile::NamedTempFile::new_in(&dest)?;
+ std::io::copy(&mut input,&mut output)?;
+ output.as_file().sync_all()?;
+ if !valid_png(output.path()){bail!("Saved PNG failed verification");}
+ output.persist_noclobber(&target)?;
  let _=std::fs::remove_file(source);
  Ok(target)
  });
@@ -95,3 +94,5 @@ pub fn run(job:Job,tx:&Sender<Event>)->Result<Progress>{
  Ok(p)
 }
 pub fn spawn(job:Job,tx:Sender<Event>){thread::spawn(move||{let result=run(job,&tx).map_err(|e|format!("{e:#}"));let _=tx.send(Event::Finished(result));});}
+
+#[cfg(test)]mod tests{use super::*;#[test]fn ignores_staging(){let d=tempfile::tempdir().unwrap();let stage=d.path().join(".bepis-job-test");std::fs::create_dir(&stage).unwrap();std::fs::write(stage.join("KK_000001.png"),b"x").unwrap();std::fs::write(d.path().join("KK_000002.PNG"),b"x").unwrap();let set=png_index(d.path());assert!(!set.contains("kk_000001.png"));assert!(set.contains("kk_000002.png"));}#[test]fn rejects_truncated_png(){let d=tempfile::tempdir().unwrap();let p=d.path().join("card.png");std::fs::write(&p,[137,80,78,71,13,10,26,10,0]).unwrap();assert!(!valid_png(&p));}}

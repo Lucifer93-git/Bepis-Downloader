@@ -1,23 +1,32 @@
 #![cfg_attr(target_os="windows",windows_subsystem="windows")]
-mod model;mod browser;mod engine;
+mod model;mod browser;mod engine;mod updater;mod cli;
 use eframe::egui;
 use model::*;
 use engine::{Event,Progress};
 use std::{path::PathBuf,sync::mpsc::{self,Receiver},time::Duration};
+enum UpdateEvent{Checked(anyhow::Result<Option<updater::Update>>),Progress(u64,u64),Prepared(anyhow::Result<PathBuf>)}
 struct App{
  settings:Settings, screen:usize, game:usize, mode:usize, ids:String,url:String,name:String,tags:String,author:String,gender:String,personality:String,pages:String,hidden:bool,types:[bool;3],
- base:String,folder:String,progress:Progress,logs:String,details:bool,receiver:Option<Receiver<Event>>,destination:Option<PathBuf>,message:String,banner:Option<egui::TextureHandle>,logo:Option<egui::TextureHandle>,update_rx:Option<Receiver<String>>,
+ base:String,folder:String,progress:Progress,logs:String,details:bool,receiver:Option<Receiver<Event>>,destination:Option<PathBuf>,message:String,banner:Option<egui::TextureHandle>,logo:Option<egui::TextureHandle>,update_rx:Option<Receiver<UpdateEvent>>,available_update:Option<updater::Update>,
 }
 fn texture(ctx:&egui::Context,name:&str,bytes:&[u8])->Option<egui::TextureHandle>{let img=image::load_from_memory(bytes).ok()?.to_rgba8();let size=[img.width() as usize,img.height() as usize];Some(ctx.load_texture(name,egui::ColorImage::from_rgba_unmultiplied(size,img.as_raw()),Default::default()))}
 fn browse(s:&mut String){if let Some(p)=rfd::FileDialog::new().pick_folder(){*s=p.display().to_string();}}
-fn field(ui:&mut egui::Ui,label:&str,value:&mut String){ui.horizontal(|ui|{ui.label(label);ui.add_sized([ui.available_width().max(100.),26.],egui::TextEdit::singleline(value));});}
-fn folder_field(ui:&mut egui::Ui,label:&str,value:&mut String){ui.horizontal(|ui|{ui.label(label);ui.add_sized([(ui.available_width()-85.).max(100.),26.],egui::TextEdit::singleline(value));if ui.button("Browse").clicked(){browse(value);}});}
+fn edit_menu(response:egui::Response,value:&mut String){
+ response.context_menu(|ui|{
+ if ui.button("Copy field").clicked(){ui.ctx().copy_text(value.clone());ui.close_menu();}
+ if ui.button("Cut field").clicked(){ui.ctx().copy_text(std::mem::take(value));ui.close_menu();}
+ if ui.button("Paste").clicked(){if let Ok(mut c)=arboard::Clipboard::new(){if let Ok(s)=c.get_text(){value.push_str(&s);}}ui.close_menu();}
+ if ui.button("Clear field").clicked(){value.clear();ui.close_menu();}
+ });
+}
+fn field(ui:&mut egui::Ui,label:&str,value:&mut String){ui.horizontal(|ui|{ui.label(label);let r=ui.add_sized([ui.available_width().max(100.),26.],egui::TextEdit::singleline(value));edit_menu(r,value);});}
+fn folder_field(ui:&mut egui::Ui,label:&str,value:&mut String){ui.horizontal(|ui|{ui.label(label);let r=ui.add_sized([(ui.available_width()-85.).max(100.),26.],egui::TextEdit::singleline(value));edit_menu(r,value);if ui.button("Browse").clicked(){browse(value);}});}
 fn open_path(p:&std::path::Path){#[cfg(target_os="windows")]let _=std::process::Command::new("explorer.exe").arg(p).spawn();#[cfg(not(target_os="windows"))]let _=std::process::Command::new("xdg-open").arg(p).spawn();}
 impl App{
  fn new(cc:&eframe::CreationContext<'_>)->Self{
  cc.egui_ctx.set_visuals(egui::Visuals::dark());
  let settings=Settings::load();let base=Self::default_folder(&settings,0);
- Self{settings,screen:0,game:0,mode:0,ids:String::new(),url:String::new(),name:String::new(),tags:String::new(),author:String::new(),gender:String::new(),personality:String::new(),pages:"1".into(),hidden:false,types:[true;3],base,folder:String::new(),progress:Progress{phase:"Ready".into(),..Default::default()},logs:String::new(),details:false,receiver:None,destination:None,message:String::new(),banner:texture(&cc.egui_ctx,"banner",include_bytes!("../assets/banner.jpg")),logo:texture(&cc.egui_ctx,"logo",include_bytes!("../assets/app-icon.png")),update_rx:None}
+ Self{settings,screen:0,game:0,mode:0,ids:String::new(),url:String::new(),name:String::new(),tags:String::new(),author:String::new(),gender:String::new(),personality:String::new(),pages:"1".into(),hidden:false,types:[true;3],base,folder:String::new(),progress:Progress{phase:"Ready".into(),..Default::default()},logs:String::new(),details:false,receiver:None,destination:None,message:String::new(),banner:texture(&cc.egui_ctx,"banner",include_bytes!("../assets/banner.jpg")),logo:texture(&cc.egui_ctx,"logo",include_bytes!("../assets/app-icon.png")),update_rx:None,available_update:None}
  }
  fn default_folder(s:&Settings,g:usize)->String{let p=match g{0=>&s.kk_default_folder,1=>&s.ai_hs2_default_folder,_=>&s.default_save_location};if !p.is_empty(){p.clone()}else if !s.default_save_location.is_empty(){s.default_save_location.clone()}else{PathBuf::from(std::env::var_os("USERPROFILE").or_else(||std::env::var_os("HOME")).unwrap_or_default()).join("Downloads").display().to_string()}}
  fn select(&mut self,screen:usize){self.screen=screen;if screen<3{self.game=screen.min(2);self.base=Self::default_folder(&self.settings,self.game);self.url.clear();}}
@@ -54,13 +63,22 @@ impl App{
  p.text(rect.left_top()+egui::vec2(106.,28.),egui::Align2::LEFT_TOP,"BepisDB Downloader",egui::FontId::proportional(32.),egui::Color32::WHITE);
  p.text(rect.left_top()+egui::vec2(106.,76.),egui::Align2::LEFT_TOP,format!("{} • Updated by LuC!f3r",env!("CARGO_PKG_VERSION")),egui::FontId::proportional(16.),egui::Color32::from_rgb(157,184,255));
  }
- fn check_updates(&mut self){if self.update_rx.is_some(){return;}let (tx,rx)=mpsc::channel();self.update_rx=Some(rx);std::thread::spawn(move||{let result=(||->anyhow::Result<String>{let c=reqwest::blocking::Client::builder().timeout(Duration::from_secs(20)).build()?;let v=c.get("https://api.github.com/repos/Lucifer93-git/Bepis-Downloader/releases").header("User-Agent","BepisDB-Rust").send()?.error_for_status()?.json::<Vec<serde_json::Value>>()?;let release=v.iter().find(|r|r["tag_name"].as_str().is_some_and(|s|s.starts_with("rust-v"))&&!r["draft"].as_bool().unwrap_or(true));Ok(release.map(|r|format!("Rust release: {} — see GitHub Releases",r["tag_name"])).unwrap_or_else(||"No published Rust release yet.".into()))})();let _=tx.send(result.unwrap_or_else(|e|format!("Update check failed: {e}")));});}
+ fn check_updates(&mut self){if self.update_rx.is_some()||self.receiver.is_some(){return;}let (tx,rx)=mpsc::channel();self.update_rx=Some(rx);std::thread::spawn(move||{let _=tx.send(UpdateEvent::Checked(updater::check()));});}
+ fn install_update(&mut self){if self.update_rx.is_some()||self.receiver.is_some(){return;}let Some(update)=self.available_update.clone()else{return;};let (tx,rx)=mpsc::channel();self.update_rx=Some(rx);std::thread::spawn(move||{let result=updater::prepare(&update,|n,total|{let _=tx.send(UpdateEvent::Progress(n,total));});let _=tx.send(UpdateEvent::Prepared(result));});}
+
 }
 impl eframe::App for App{
  fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){
  let mut finished=false;
  if let Some(rx)=&self.receiver{while let Ok(event)=rx.try_recv(){match event{Event::Log(s)=>{self.logs.push_str(&s);self.logs.push('\n');},Event::Progress(p)=>self.progress=p,Event::Finished(r)=>{finished=true;match r{Ok(p)=>self.progress=p,Err(e)=>{self.message=e.clone();self.logs.push_str(&e);self.progress.phase="Interrupted".into();}}}}}}
- if finished{self.receiver=None;}if let Some(rx)=&self.update_rx{if let Ok(s)=rx.try_recv(){self.message=s;self.update_rx=None;}}
+ if finished{self.receiver=None;}
+ let mut update_done=false;
+ if let Some(rx)=&self.update_rx{while let Ok(event)=rx.try_recv(){match event{
+ UpdateEvent::Checked(r)=>{update_done=true;match r{Ok(Some(v))=>{self.message=format!("Update available: {}",v.version);self.available_update=Some(v);},Ok(None)=>{self.available_update=None;self.message="No newer Rust release available".into();},Err(e)=>self.message=format!("Update check failed: {e:#}")}},
+ UpdateEvent::Progress(n,total)=>self.message=format!("Downloading update: {} / {} bytes",n,total),
+ UpdateEvent::Prepared(r)=>{update_done=true;match r.and_then(|p|updater::launch(&p)){Ok(())=>ctx.send_viewport_cmd(egui::ViewportCommand::Close),Err(e)=>self.message=format!("Update failed: {e:#}")}}
+ }}}
+ if update_done{self.update_rx=None;}
  if self.receiver.is_some()||self.update_rx.is_some(){ctx.request_repaint_after(Duration::from_millis(100));}
  egui::TopBottomPanel::top("header").show(ctx,|ui|self.header(ui));
  egui::SidePanel::left("navigation").resizable(false).default_width(180.).show(ctx,|ui|{ui.heading("Downloader");for (i,n) in ["Koikatsu","AI / HS2","User Page","Settings","About / Updates"].iter().enumerate(){if ui.selectable_label(self.screen==i,*n).clicked(){self.select(i);}}ui.separator();ui.label(if self.receiver.is_some(){"Working"}else{"Ready"});});
@@ -77,10 +95,10 @@ impl eframe::App for App{
  ui.checkbox(&mut self.settings.notify_on_complete,"Windows notification when download finishes");ui.checkbox(&mut self.settings.close_browser_after_download,"Close browser after download");if ui.button("Save Settings").clicked(){self.message=match self.settings.save(){Ok(())=>"Settings saved".into(),Err(e)=>e.to_string()};}
  }else if self.screen==4{
  ui.heading("About");ui.label(format!("Rust development build {}",env!("CARGO_PKG_VERSION")));ui.label("Original project: BepisDB-downloader by 0AwsD0");ui.hyperlink("https://github.com/0AwsD0/BepisDB-downloader");ui.label("Updated by LuC!f3r");ui.hyperlink("https://github.com/Lucifer93-git/Bepis-Downloader/releases");if ui.button("Check Rust releases").clicked(){self.check_updates();}
- ui.label("Automatic installation is not implemented in this development build.");
+ if let Some(v)=&self.available_update{ui.label(format!("New version: {}",v.version));if ui.add_enabled(cfg!(windows)&&self.receiver.is_none()&&self.update_rx.is_none(),egui::Button::new("Update now")).clicked(){self.install_update();}}
  }else{
  ui.heading(["Koikatsu","AI Shoujo / Honey Select 2","User Page"][self.game]);
- ui.add_enabled_ui(self.receiver.is_none(),|ui|{
+ ui.add_enabled_ui(self.receiver.is_none()&&self.update_rx.is_none(),|ui|{
  if self.game<2{ui.horizontal(|ui|{for (i,n) in ["Card IDs","Scene IDs","URL / Search"].iter().enumerate(){ui.selectable_value(&mut self.mode,i,*n);}});}
  if self.game<2&&self.mode<2{field(ui,"IDs (123, 125-130)",&mut self.ids);}else{
  field(ui,if self.game==2{"User Page URL"}else{"BepisDB URL (optional)"},&mut self.url);
@@ -106,4 +124,4 @@ impl eframe::App for App{
  });});
  }
 }
-fn main()->eframe::Result<()> {let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1180.,850.]).with_min_inner_size([800.,600.]),..Default::default()};eframe::run_native("BepisDB Downloader — Rust",options,Box::new(|cc|Ok(Box::new(App::new(cc)))))}
+fn main()->eframe::Result<()> {if std::env::args_os().len()>1{if let Err(e)=cli::run(){eprintln!("{e:#}");std::process::exit(1);}return Ok(());}let icon=eframe::icon_data::from_png_bytes(include_bytes!("../assets/app-icon.png")).ok();let options=eframe::NativeOptions{viewport:{let v=egui::ViewportBuilder::default();if let Some(icon)=icon{v.with_icon(icon)}else{v}}.with_inner_size([1180.,850.]).with_min_inner_size([800.,600.]),..Default::default()};eframe::run_native("BepisDB Downloader — Rust",options,Box::new(|cc|Ok(Box::new(App::new(cc)))))}

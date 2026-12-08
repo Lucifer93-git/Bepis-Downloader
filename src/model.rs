@@ -34,7 +34,7 @@ impl Settings {
    "recent_user_urls"=>v.recent_user_urls=serde_json::from_str(x).unwrap_or_default(),_=>{} }}}
   v
  }
- pub fn save(&self)->Result<()> {let p=config_dir();std::fs::create_dir_all(&p)?;std::fs::write(p.join("rust-settings.json"),serde_json::to_vec_pretty(self)?)?;Ok(())}
+ pub fn save(&self)->Result<()> {let p=config_dir();std::fs::create_dir_all(&p)?;let mut f=tempfile::NamedTempFile::new_in(&p)?;use std::io::Write;f.write_all(&serde_json::to_vec_pretty(self)?)?;f.as_file().sync_all()?;f.persist(p.join("rust-settings.json"))?;Ok(())}
  pub fn remember(&mut self,user:bool,url:&str){let v=if user{&mut self.recent_user_urls}else{&mut self.recent_search_urls};v.retain(|x|x!=url);v.insert(0,url.into());v.truncate(10);}
 }
 #[derive(Clone,Debug,PartialEq,Eq,Hash)]

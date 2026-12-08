@@ -1,0 +1,1 @@
+fn main(){println!("cargo:rerun-if-changed=assets/app.ico");if std::env::var("CARGO_CFG_TARGET_OS").as_deref()==Ok("windows"){let mut res=winres::WindowsResource::new();res.set_icon("assets/app.ico");res.set("FileDescription","BepisDB Downloader V2");res.set("ProductName","BepisDB Downloader");res.compile().expect("Windows icon resources");}}

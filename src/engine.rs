@@ -1,6 +1,6 @@
 use crate::{browser::Browser,model::*};
 use anyhow::{anyhow,bail,Result};
-use serde_json::{Value,json};
+use serde_json::Value;
 use std::{collections::{HashSet,HashMap},path::{Path,PathBuf},sync::mpsc::Sender,time::{Duration,Instant,SystemTime},thread};
 #[derive(Clone,Default)]
 pub struct Progress{pub phase:String,pub page:u32,pub pages:u32,pub total:usize,pub done:usize,pub downloaded:usize,pub skipped:usize,pub failed:Vec<String>}

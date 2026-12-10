@@ -2,9 +2,13 @@ name: Rust Windows validation
 on:
   push:
     branches: [main-v2-rust-rewrite]
-    tags: ['rust-v*']
+    tags: ['rust-v*', 'r[0-9]*']
   workflow_dispatch:
     inputs:
+      release_tag:
+        description: Existing r-number release tag to build and attach assets to (e.g. r39)
+        type: string
+        required: false
       publish_prerelease:
         description: Publish the Cargo version as a Rust prerelease after validation
         type: boolean
@@ -18,6 +22,8 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Read package version
         id: version
@@ -27,7 +33,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
           $version = ($metadata.packages | Where-Object { $_.name -eq 'bepis-downloader' }).version
           if (!$version) { throw "Version not found" }
-          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "rust-v$version") { throw "Tag and Cargo version differ" }
+          if ($env:GITHUB_REF_NAME -like 'rust-v*' -and $env:GITHUB_REF_NAME -ne "rust-v$version") { throw "Tag and Cargo version differ" }
           "version=$version" >> $env:GITHUB_OUTPUT
       - name: Obtain standalone Selenium Manager
         shell: pwsh
@@ -63,9 +69,16 @@ jobs:
           name: release-zip
           path: BepisDB-Rust-*-Windows.zip
           if-no-files-found: error
+      - uses: actions/upload-artifact@v5
+        with:
+          name: windows-executables
+          path: |
+            package/bepis-downloader.exe
+            package/selenium-manager.exe
+          if-no-files-found: error
   publish:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/rust-v') || (github.ref_name == github.event.repository.default_branch && ((github.event_name == 'workflow_dispatch' && inputs.publish_prerelease) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Release Rust prerelease: '))))
+    if: startsWith(github.ref, 'refs/tags/r') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') || (github.ref_name == github.event.repository.default_branch && ((github.event_name == 'workflow_dispatch' && inputs.publish_prerelease) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Release Rust prerelease: '))))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -73,13 +86,34 @@ jobs:
       - uses: actions/download-artifact@v5
         with:
           name: release-zip
-      - name: Publish validated prerelease
+      - uses: actions/download-artifact@v5
+        with:
+          name: windows-executables
+      - name: Publish validated Windows assets
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build.outputs.version }}
+          REQUESTED_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
           tag="rust-v$VERSION"
+          if [[ -n "$REQUESTED_TAG" ]]; then
+            [[ "$REQUESTED_TAG" =~ ^r[0-9]+$ ]] || { echo "Invalid release tag"; exit 1; }
+            tag="$REQUESTED_TAG"
+          elif [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+          fi
+          if [[ "$tag" =~ ^r[0-9]+$ ]]; then
+            mv "BepisDB-Rust-$VERSION-Windows.zip" "BepisDB-$tag-Windows.zip"
+            asset="BepisDB-$tag-Windows.zip"
+            sha256sum "$asset" bepis-downloader.exe selenium-manager.exe > "$asset.sha256"
+            if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == "$tag" ]] || exit 1
+              gh release create "$tag" --verify-tag --repo "$GITHUB_REPOSITORY" --title "Bepis Downloader $tag" --notes "Validated Windows build. Download the ZIP for the complete portable package."
+            fi
+            gh release upload "$tag" "$asset" "$asset.sha256" bepis-downloader.exe selenium-manager.exe --clobber --repo "$GITHUB_REPOSITORY"
+            exit 0
+          fi
           asset="BepisDB-Rust-$VERSION-Windows.zip"
           test -f "$asset"
           sha256sum "$asset" > "$asset.sha256"

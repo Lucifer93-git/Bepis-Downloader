@@ -13,10 +13,35 @@ fn last_page(b:&Browser,page:u32,count:usize)->Result<u32>{let v=b.script(r#"let
 fn png_index(path:&Path)->HashSet<String>{walkdir::WalkDir::new(path).into_iter().filter_entry(|e|!e.file_name().to_string_lossy().starts_with(".bepis-job-")).filter_map(|e|e.ok()).filter(|x|x.file_type().is_file()).filter_map(|x|x.file_name().to_str().map(str::to_lowercase)).filter(|n|n.ends_with(".png")).collect()}
 type Snapshot=HashMap<PathBuf,(u64,SystemTime)>;
 fn snapshot(dir:&Path)->Snapshot{std::fs::read_dir(dir).into_iter().flatten().filter_map(|e|{let e=e.ok()?;let m=e.metadata().ok()?;m.is_file().then(|| (e.path(),(m.len(),m.modified().unwrap_or(SystemTime::UNIX_EPOCH))))}).collect()}
+// Validate the PNG image without discarding game-specific bytes after IEND.
 fn valid_png(path:&Path)->bool{
- use std::io::Read;
+ use std::io::{Read,Seek,SeekFrom};
  let Ok(mut f)=std::fs::File::open(path) else{return false;};
- let mut sig=[0;8];if f.read_exact(&mut sig).is_err()||sig!=[137,80,78,71,13,10,26,10]{return false;} use std::io::{Seek,SeekFrom};let mut end=[0;12];f.seek(SeekFrom::End(-12)).is_ok()&&f.read_exact(&mut end).is_ok()&&end==[0,0,0,0,73,69,78,68,174,66,96,130]
+ let Ok(meta)=f.metadata() else{return false;};
+ let size=meta.len();
+ let mut sig=[0;8];
+ if f.read_exact(&mut sig).is_err()||sig!=[137,80,78,71,13,10,26,10]{return false;}
+ let mut first=true;let mut idat=false;
+ loop{
+  let mut header=[0;8];if f.read_exact(&mut header).is_err(){return false;}
+  let len=u32::from_be_bytes([header[0],header[1],header[2],header[3]]) as u64;
+  let kind=&header[4..8];
+  let Ok(pos)=f.stream_position() else{return false;};
+  if len>0x7fff_ffff||pos.checked_add(len+4).is_none_or(|end|end>size){return false;}
+  if first&&(kind!=b"IHDR"||len!=13){return false;}
+  if !first&&kind==b"IHDR"{return false;}
+  first=false;
+  if kind==b"IDAT"{idat=true;}
+  if kind==b"IEND"{
+   let mut crc=[0;4];
+   if len!=0||!idat||f.read_exact(&mut crc).is_err()||crc!=[174,66,96,130]{return false;}
+   // Decode only the PNG prefix, checking image data as well as chunk boundaries.
+   if f.seek(SeekFrom::Start(0)).is_err(){return false;}
+   let reader=std::io::BufReader::new(f);
+   return image::ImageReader::with_format(reader,image::ImageFormat::Png).decode().is_ok();
+  }
+  if f.seek(SeekFrom::Current((len+4) as i64)).is_err(){return false;}
+ }
 }
 fn temp(p:&Path)->bool{matches!(p.extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),"part"|"crdownload"|"tmp"|"download")}
 fn download(b:&Browser,dir:&Path,element:Option<Value>,item:&Item)->Result<PathBuf>{
@@ -26,11 +51,25 @@ fn download(b:&Browser,dir:&Path,element:Option<Value>,item:&Item)->Result<PathB
  if control.is_null(){bail!("No visible Download control");}
  b.script("arguments[0].scrollIntoView({block:'center'});",vec![control.clone()])?;
  if b.click(&control).is_err(){b.script("arguments[0].click();",vec![control])?;}
- let start=Instant::now();let mut last=start;let mut prev=before.clone();let mut seen=HashSet::new();
- loop{thread::sleep(Duration::from_millis(500));let now=snapshot(dir);let changed:Vec<_>=now.iter().filter(|(p,s)|before.get(*p)!=Some(*s)).collect();
- for (p,s) in &changed{seen.insert((*p).clone());if prev.get(*p)!=Some(*s){last=Instant::now();}}
- if !changed.iter().any(|(p,_)|temp(p)){for (p,(size,_)) in &changed{if *size>8&&p.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case(&item.filename())){use std::io::Read;let mut sig=[0;8];if std::fs::File::open(p)?.read_exact(&mut sig).is_ok()&&sig==[137,80,78,71,13,10,26,10]{return Ok(p.to_path_buf());}}}}
- prev=now;if last.elapsed()>=Duration::from_secs(180)||start.elapsed()>=Duration::from_secs(900){break;}
+ let start=Instant::now();let mut last=start;let mut prev=before.clone();
+ let mut candidate:Option<(PathBuf,(u64,SystemTime),Instant)>=None;
+ let expected=item.filename();
+ loop{
+  thread::sleep(Duration::from_millis(500));
+  let now=snapshot(dir);
+  let changed:Vec<_>=now.iter().filter(|(p,s)|before.get(*p)!=Some(*s)).collect();
+  if now!=prev{last=Instant::now();}
+  if now.keys().any(|p|temp(p)){candidate=None;}
+  else if let Some((p,s))=changed.iter().copied().find(|(p,s)|s.0>8&&p.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.eq_ignore_ascii_case(&expected))){
+   match &candidate{
+    Some((old_path,old_meta,since)) if old_path==p&&old_meta==s=>{
+     if since.elapsed()>=Duration::from_secs(2)&&valid_png(p){return Ok(p.to_path_buf());}
+    },
+    _=>candidate=Some((p.to_path_buf(),*s,Instant::now())),
+   }
+  }else{candidate=None;}
+  prev=now;
+  if last.elapsed()>=Duration::from_secs(180)||start.elapsed()>=Duration::from_secs(900){break;}
  }
  // Do not remove unrelated or still-active browser files.
  bail!("Expected PNG did not finish; inspect any partial files in the destination")
@@ -73,7 +112,10 @@ pub fn run(job:Job,tx:&Sender<Event>)->Result<Progress>{
  // Copy with create_new: never replace a card already saved by the user.
  let mut input=std::fs::File::open(&source)?;
  let mut output=tempfile::NamedTempFile::new_in(&dest)?;
- std::io::copy(&mut input,&mut output)?;
+ let before=input.metadata()?;
+ let copied=std::io::copy(&mut input,&mut output)?;
+ let after=input.metadata()?;
+ if copied!=before.len()||after.len()!=before.len()||after.modified()?!=before.modified()?{bail!("Downloaded file changed during copy");}
  output.as_file().sync_all()?;
  if !valid_png(output.path()){bail!("Saved PNG failed verification");}
  output.persist_noclobber(&target)?;
@@ -82,10 +124,10 @@ pub fn run(job:Job,tx:&Sender<Event>)->Result<Progress>{
  });
  match result{Ok(target)=>{p.downloaded+=1;completed.push((i.id.to_string(),target));existing.insert(i.filename().to_lowercase());log(tx,format!("{}: Downloaded",i.id));},Err(e)=>{p.failed.push(i.id.to_string());log(tx,format!("{}: Failed: {e:#}",i.id));}}
  emit(tx,&p);
- if index+1<missing.len(){let wait=if p.done%10==0{5}else{3};if wait==5{p.phase="Waiting 5 seconds".into();emit(tx,&p);log(tx,"Waiting 5 seconds to avoid overloading the website");}thread::sleep(Duration::from_secs(wait));p.phase="Downloading".into();}
+ if index+1<missing.len(){let wait=if (index+1)%10==0{5}else{3};if wait==5{p.phase="Waiting 5 seconds".into();emit(tx,&p);log(tx,"Waiting 5 seconds to avoid overloading the website");}thread::sleep(Duration::from_secs(wait));p.phase="Downloading".into();}
  }
  for (id,path) in completed{if !valid_png(&path){p.downloaded=p.downloaded.saturating_sub(1);p.failed.push(id);log(tx,format!("Post-download verification failed: {}",path.display()));}}
- p.phase="Complete".into();emit(tx,&p);
+ p.phase=if p.failed.is_empty(){"Complete"}else{"Finished with failures"}.into();emit(tx,&p);
  if job.settings.browser_mode!="headless"&&!job.settings.close_browser_after_download{
  // A retained browser may still be writing; preserve its isolated directory.
  b.keep_open();let path=staging.keep();log(tx,format!("Browser left open; temporary workspace retained: {}",path.display()));
@@ -96,3 +138,20 @@ pub fn run(job:Job,tx:&Sender<Event>)->Result<Progress>{
 pub fn spawn(job:Job,tx:Sender<Event>){thread::spawn(move||{let result=run(job,&tx).map_err(|e|format!("{e:#}"));let _=tx.send(Event::Finished(result));});}
 
 #[cfg(test)]mod tests{use super::*;#[test]fn ignores_staging(){let d=tempfile::tempdir().unwrap();let stage=d.path().join(".bepis-job-test");std::fs::create_dir(&stage).unwrap();std::fs::write(stage.join("KK_000001.png"),b"x").unwrap();std::fs::write(d.path().join("KK_000002.PNG"),b"x").unwrap();let set=png_index(d.path());assert!(!set.contains("kk_000001.png"));assert!(set.contains("kk_000002.png"));}#[test]fn rejects_truncated_png(){let d=tempfile::tempdir().unwrap();let p=d.path().join("card.png");std::fs::write(&p,[137,80,78,71,13,10,26,10,0]).unwrap();assert!(!valid_png(&p));}}
+
+#[cfg(test)]mod card_validation_tests{
+ use super::*;
+ #[test]fn accepts_card_payload_after_iend(){
+  let d=tempfile::tempdir().unwrap();let p=d.path().join("card.png");
+  image::RgbaImage::from_pixel(2,2,image::Rgba([12,34,56,255])).save(&p).unwrap();
+  assert!(valid_png(&p));
+  let mut data=std::fs::read(&p).unwrap();data.extend_from_slice(b"game-specific card payload");
+  std::fs::write(&p,&data).unwrap();assert!(valid_png(&p));assert_eq!(std::fs::read(&p).unwrap(),data);
+ }
+ #[test]fn rejects_missing_iend(){
+  let d=tempfile::tempdir().unwrap();let p=d.path().join("card.png");
+  image::RgbaImage::new(2,2).save(&p).unwrap();
+  let mut data=std::fs::read(&p).unwrap();data.truncate(data.len()-12);
+  std::fs::write(&p,data).unwrap();assert!(!valid_png(&p));
+ }
+}

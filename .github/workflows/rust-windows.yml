@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Existing r-number release tag to build and attach assets to (e.g. r39)
+        description: Existing r-number release tag to build and attach assets to (e.g. r40-beta)
         type: string
         required: false
       publish_prerelease:
@@ -102,12 +102,12 @@ jobs:
           set -euo pipefail
           tag="rust-v$VERSION"
           if [[ -n "$REQUESTED_TAG" ]]; then
-            [[ "$REQUESTED_TAG" =~ ^r[0-9]+$ ]] || { echo "Invalid release tag"; exit 1; }
+            [[ "$REQUESTED_TAG" =~ ^r[0-9]+(-beta)?$ ]] || { echo "Invalid release tag"; exit 1; }
             tag="$REQUESTED_TAG"
           elif [[ "$GITHUB_REF_TYPE" == tag ]]; then
             tag="$GITHUB_REF_NAME"
           fi
-          if [[ "$tag" =~ ^r[0-9]+$ ]]; then
+          if [[ "$tag" =~ ^r[0-9]+(-beta)?$ ]]; then
             mv "BepisDB-Rust-$VERSION-Windows.zip" "BepisDB-$tag-Windows.zip"
             asset="BepisDB-$tag-Windows.zip"
             sha256sum "$asset" bepis-downloader.exe selenium-manager.exe > "$asset.sha256"

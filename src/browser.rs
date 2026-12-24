@@ -6,6 +6,7 @@ use crate::model::Settings;
 // Keep driver console processes hidden without hiding the selected browser.
 fn background_command(program:impl AsRef<std::ffi::OsStr>)->Command{
  let mut command=Command::new(program);
+ command.current_dir(std::env::temp_dir());
  #[cfg(windows)]{use std::os::windows::process::CommandExt;command.creation_flags(0x08000000);}
  command
 }
@@ -32,7 +33,7 @@ impl Browser{
  pub fn start(s:&Settings,dest:&Path)->Result<Self>{
   let exe=match s.browser.as_str(){"firefox"=>"geckodriver","chrome"=>"chromedriver","edge"=>"msedgedriver",_=>bail!("Unsupported browser")};
   let configured=if s.driver_path.is_empty(){std::env::var_os("BEPIS_DRIVER").map(std::path::PathBuf::from)}else{Some(s.driver_path.clone().into())};
-  let driver=match configured{Some(p)=>p,None=>resolve_driver(&s.browser,exe)?};
+  let driver=match configured{Some(p)=>p.canonicalize().context("Resolve configured WebDriver path")?,None=>resolve_driver(&s.browser,exe)?};
   let port=std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
   let head=s.browser_mode=="headless";
   let log=tempfile::tempfile().context("Create WebDriver diagnostic log")?;
@@ -42,8 +43,8 @@ impl Browser{
    command.env("MOZ_NO_REMOTE","1").env_remove("MOZ_HEADLESS").env_remove("MOZ_HEADLESS_WIDTH").env_remove("MOZ_HEADLESS_HEIGHT");
    if head{command.env("MOZ_HEADLESS","1").env("MOZ_HEADLESS_WIDTH","1920").env("MOZ_HEADLESS_HEIGHT","1080");}
   }
-  let child=command.arg(format!("--port={port}")).stdout(Stdio::from(log.try_clone()?)).stderr(Stdio::from(log.try_clone()?)).spawn().with_context(||format!("Install a matching {exe} or select its path in Settings"))?;
   let client=Client::builder().timeout(Duration::from_secs(65)).no_proxy().build()?;
+  let child=command.arg(format!("--port={port}")).stdout(Stdio::from(log.try_clone()?)).stderr(Stdio::from(log.try_clone()?)).spawn().with_context(||format!("Install a matching {exe} or select its path in Settings"))?;
   let mut b=Self{client,base:format!("http://127.0.0.1:{port}"),session:String::new(),child:Some(child)};
   let mut ready=false;for _ in 0..100{if let Some(status)=b.child.as_mut().unwrap().try_wait()?{bail!("WebDriver exited during startup: {status}; {}",diagnostics(&log));}if b.client.get(format!("{}/status",b.base)).timeout(Duration::from_millis(500)).send().is_ok(){ready=true;break;}thread::sleep(Duration::from_millis(200));}
   if !ready{bail!("WebDriver did not start: {}",diagnostics(&log));}
@@ -65,6 +66,6 @@ impl Browser{
  pub fn script(&self,script:&str,args:Vec<Value>)->Result<Value>{self.cmd("POST","/execute/sync",Some(json!({"script":script,"args":args})))}
  pub fn hover(&self,element:Value)->Result<()>{self.cmd("POST","/actions",Some(json!({"actions":[{"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"},"actions":[{"type":"pointerMove","duration":250,"origin":element,"x":0,"y":0}]}]})))?;thread::sleep(Duration::from_millis(400));Ok(())}
  pub fn click(&self,element:&Value)->Result<()>{let id=element["element-6066-11e4-a52e-4f735466cecf"].as_str().ok_or_else(||anyhow!("Missing Download control"))?;self.cmd("POST",&format!("/element/{id}/click"),Some(json!({})))?;Ok(())}
- pub fn keep_open(mut self){self.child.take();self.session.clear();}
+ pub fn keep_open(mut self){if let Some(mut child)=self.child.take(){let _=thread::spawn(move||{let _=child.wait();});}self.session.clear();}
 }
 impl Drop for Browser{fn drop(&mut self){if !self.session.is_empty(){let _=self.cmd("DELETE","",None);}if let Some(mut child)=self.child.take(){let _=child.kill();let _=child.wait();}}}

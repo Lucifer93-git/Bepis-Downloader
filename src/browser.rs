@@ -22,6 +22,11 @@ fn resolve_driver(browser:&str,exe:&str)->Result<std::path::PathBuf>{
  // Preserve manual PATH setup as a fallback.
  Ok(std::path::PathBuf::from(exe))
 }
+fn diagnostics(log:&std::fs::File)->String{
+ use std::io::{Read,Seek,SeekFrom};
+ let result=(||->std::io::Result<String>{let mut f=log.try_clone()?;let len=f.metadata()?.len();f.seek(SeekFrom::Start(len.saturating_sub(8192)))?;let mut bytes=Vec::new();f.take(8192).read_to_end(&mut bytes)?;Ok(String::from_utf8_lossy(&bytes).trim().to_owned())})();
+ match result{Ok(s) if !s.is_empty()=>s,_=>"No driver output captured".into()}
+}
 pub struct Browser{client:Client,base:String,session:String,child:Option<Child>}
 impl Browser{
  pub fn start(s:&Settings,dest:&Path)->Result<Self>{
@@ -29,18 +34,21 @@ impl Browser{
   let configured=if s.driver_path.is_empty(){std::env::var_os("BEPIS_DRIVER").map(std::path::PathBuf::from)}else{Some(s.driver_path.clone().into())};
   let driver=match configured{Some(p)=>p,None=>resolve_driver(&s.browser,exe)?};
   let port=std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
-  let child=background_command(&driver).arg(format!("--port={port}")).stdout(Stdio::null()).stderr(Stdio::null()).spawn().with_context(||format!("Install a matching {exe} or select its path in Settings"))?;
+  let head=s.browser_mode=="headless";
+  let log=tempfile::tempfile().context("Create WebDriver diagnostic log")?;
+  let mut command=background_command(&driver);
+  if s.browser=="firefox"&&head{command.env("MOZ_HEADLESS","1").env("MOZ_HEADLESS_WIDTH","1920").env("MOZ_HEADLESS_HEIGHT","1080");}
+  let child=command.arg(format!("--port={port}")).stdout(Stdio::from(log.try_clone()?)).stderr(Stdio::from(log.try_clone()?)).spawn().with_context(||format!("Install a matching {exe} or select its path in Settings"))?;
   let client=Client::builder().timeout(Duration::from_secs(65)).no_proxy().build()?;
   let mut b=Self{client,base:format!("http://127.0.0.1:{port}"),session:String::new(),child:Some(child)};
-  let mut ready=false;for _ in 0..50{if b.client.get(format!("{}/status",b.base)).timeout(Duration::from_millis(500)).send().is_ok(){ready=true;break;}thread::sleep(Duration::from_millis(200));}
-  if !ready{bail!("WebDriver did not start");}
+  let mut ready=false;for _ in 0..100{if let Some(status)=b.child.as_mut().unwrap().try_wait()?{bail!("WebDriver exited during startup: {status}; {}",diagnostics(&log));}if b.client.get(format!("{}/status",b.base)).timeout(Duration::from_millis(500)).send().is_ok(){ready=true;break;}thread::sleep(Duration::from_millis(200));}
+  if !ready{bail!("WebDriver did not start: {}",diagnostics(&log));}
   let dir=dest.to_string_lossy();
-  let head=s.browser_mode=="headless";
   let caps=match s.browser.as_str(){
-   "firefox"=>json!({"browserName":"firefox","moz:firefoxOptions":{"args":if head{vec!["-headless"]}else{vec![]},"prefs":{"browser.download.folderList":2,"browser.download.dir":dir,"browser.download.useDownloadDir":true,"browser.helperApps.neverAsk.saveToDisk":"image/png;application/octet-stream","dom.webnotifications.enabled":false}}}),
+   "firefox"=>json!({"browserName":"firefox","moz:firefoxOptions":{"args":if head{vec!["-headless","--width=1920","--height=1080"]}else{vec![]},"prefs":{"browser.download.folderList":2,"browser.download.dir":dir,"browser.download.useDownloadDir":true,"browser.helperApps.neverAsk.saveToDisk":"image/png;application/octet-stream","dom.webnotifications.enabled":false}}}),
    n=>{let key=if n=="edge"{"ms:edgeOptions"}else{"goog:chromeOptions"};let mut c=json!({"browserName":if n=="edge"{"MicrosoftEdge"}else{"chrome"}});c[key]=json!({"args":if head{vec!["--headless=new","--window-size=1920,1080","--disable-notifications"]}else{vec!["--disable-notifications"]},"prefs":{"download.default_directory":dir,"download.prompt_for_download":false,"download.directory_upgrade":true}});c}
   };
-  let v=b.request("POST","/session",Some(json!({"capabilities":{"alwaysMatch":caps}})))?;
+  let v=b.request("POST","/session",Some(json!({"capabilities":{"alwaysMatch":caps}}))).map_err(|e|anyhow!("{e:#}\nBrowser: {} ({})\nWebDriver diagnostics: {}",s.browser,s.browser_mode,diagnostics(&log)))?;
   b.session=v["sessionId"].as_str().ok_or_else(||anyhow!("Missing session ID"))?.into();
   b.cmd("POST","/timeouts",Some(json!({"pageLoad":45000,"script":30000})))?;Ok(b)
  }

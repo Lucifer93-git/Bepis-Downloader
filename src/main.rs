@@ -45,6 +45,8 @@ impl App{
  style.spacing.interact_size=egui::vec2(44.,32.);
  style.text_styles.insert(egui::TextStyle::Body,egui::FontId::proportional(15.));
  style.text_styles.insert(egui::TextStyle::Button,egui::FontId::proportional(15.));
+ for w in [&mut style.visuals.widgets.inactive,&mut style.visuals.widgets.hovered,&mut style.visuals.widgets.active]{w.weak_bg_fill=w.bg_fill;w.corner_radius=egui::CornerRadius::same(8);}
+ style.spacing.button_padding=egui::vec2(12.,8.);
  cc.egui_ctx.set_style(style);
  let settings=Settings::load();let base=Self::default_folder(&settings,0);
  Self{settings,screen:5,game:0,mode:0,ids:String::new(),url:String::new(),name:String::new(),tags:String::new(),author:String::new(),gender:String::new(),personality:String::new(),pages:"1".into(),hidden:false,types:[true;3],base,folder:String::new(),progress:Progress{phase:"Ready".into(),..Default::default()},logs:String::new(),details:false,receiver:None,destination:None,message:String::new(),banner:texture(&cc.egui_ctx,"banner",include_bytes!("../assets/banner.jpg")),logo:texture(&cc.egui_ctx,"logo",include_bytes!("../assets/app-icon.png")),update_rx:None,available_update:None}
@@ -90,6 +92,7 @@ impl App{
 }
 impl eframe::App for App{
  fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){
+ if ctx.input(|i|i.viewport().close_requested())&&self.receiver.is_some(){ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);self.message="Please wait for the active download to finish and clean up before closing.".into();}
  let mut finished=false;
  if let Some(rx)=&self.receiver{while let Ok(event)=rx.try_recv(){match event{Event::Log(s)=>{self.logs.push_str(&s);self.logs.push('\n');},Event::Progress(p)=>self.progress=p,Event::Finished(r)=>{finished=true;match r{Ok(p)=>self.progress=p,Err(e)=>{self.message=e.clone();self.logs.push_str(&e);self.progress.phase="Interrupted".into();}}}}}}
  if finished{self.receiver=None;}
@@ -118,7 +121,7 @@ impl eframe::App for App{
  ("AI / HS2","AI Shoujo and Honey Select 2 cards, scenes, URLs, and searches.",rgb(47,140,255),1),
  ("User Page","Download directly from a BepisDB user profile, including hidden cards.",rgb(34,181,115),2),
  ("Updates","Check GitHub for a newer downloader version.",rgb(243,154,47),4)
- ].into_iter().enumerate(){panel(color).show(&mut cols[i],|ui|{ui.set_min_width(ui.available_width());ui.label(egui::RichText::new(title).size(22.).strong());ui.allocate_ui(egui::vec2(ui.available_width(),110.),|ui|{ui.label(desc);});if ui.add_sized([ui.available_width(),42.],egui::Button::new("Open  →").fill(color)).clicked(){self.select(target);if target==4{self.check_updates();}}});}});
+ ].into_iter().enumerate(){panel(color).show(&mut cols[i],|ui|{let width=ui.available_width();ui.set_min_width(width);ui.set_min_height(220.);ui.with_layout(egui::Layout::top_down(egui::Align::LEFT),|ui|{ui.add_sized([width,32.],egui::Label::new(egui::RichText::new(title).size(22.).strong()));ui.allocate_ui_with_layout(egui::vec2(width,110.),egui::Layout::top_down(egui::Align::LEFT),|ui|{ui.add(egui::Label::new(egui::RichText::new(desc).color(rgb(158,176,208))).wrap());});});if ui.add_sized([width,42.],egui::Button::new("Open").fill(color)).clicked(){self.select(target);if target==4{self.check_updates();}}});}});
  }else if self.screen==3{
  heading(ui,"Settings","Saved and reused on the next run.");
  panel(rgb(44,60,87)).show(ui,|ui|{
@@ -159,11 +162,11 @@ impl eframe::App for App{
  if ui.add_enabled(!self.progress.failed.is_empty(),egui::Button::new("Export Failed IDs")).clicked(){if let Some(p)=rfd::FileDialog::new().set_file_name("bepis-failed-ids.txt").save_file(){self.message=match std::fs::write(p,self.progress.failed.join("\n")){Ok(())=>"Exported failed IDs".into(),Err(e)=>e.to_string()};}}
  });
  });}
- if self.screen<3||self.screen==5{ui.add_space(12.);panel(rgb(44,60,87)).show(ui,|ui|{
+ if self.screen<3{ui.add_space(12.);panel(rgb(44,60,87)).show(ui,|ui|{
  if ui.button(if self.details{"Hide Details"}else{"Show Details"}).clicked(){self.details=!self.details;}
  if self.details{egui::ScrollArea::vertical().id_salt("raw").max_height(220.).stick_to_bottom(true).show(ui,|ui|{ui.add(egui::TextEdit::multiline(&mut self.logs.as_str()).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).interactive(false));});}
  });}
- if !self.message.is_empty(){ui.separator();ui.label(&self.message);}
+ if !self.message.is_empty()&&(self.screen>=3||self.progress.phase!="Interrupted"){ui.separator();ui.label(&self.message);}
  });});
  }
 }

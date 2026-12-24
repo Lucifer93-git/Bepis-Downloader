@@ -27,7 +27,7 @@ fn edit_menu(response:egui::Response,value:&mut String){
  });
 }
 fn field(ui:&mut egui::Ui,label:&str,value:&mut String){ui.horizontal(|ui|{ui.add_sized([160.,26.],egui::Label::new(label));let r=ui.add_sized([ui.available_width().max(100.),26.],egui::TextEdit::singleline(value));edit_menu(r,value);});}
-fn folder_field(ui:&mut egui::Ui,label:&str,value:&mut String){ui.horizontal(|ui|{ui.label(label);let r=ui.add_sized([(ui.available_width()-85.).max(100.),26.],egui::TextEdit::singleline(value));edit_menu(r,value);if ui.button("Browse").clicked(){browse(value);}});}
+fn folder_field(ui:&mut egui::Ui,label:&str,value:&mut String){ui.horizontal(|ui|{ui.add_sized([160.,26.],egui::Label::new(label));let r=ui.add_sized([(ui.available_width()-85.).max(100.),26.],egui::TextEdit::singleline(value));edit_menu(r,value);if ui.button("Browse").clicked(){browse(value);}});}
 fn open_path(p:&std::path::Path){#[cfg(target_os="windows")]let _=std::process::Command::new("explorer.exe").arg(p).spawn();#[cfg(not(target_os="windows"))]let _=std::process::Command::new("xdg-open").arg(p).spawn();}
 impl App{
  fn new(cc:&eframe::CreationContext<'_>)->Self{
@@ -103,11 +103,11 @@ impl eframe::App for App{
  if self.receiver.is_some()||self.update_rx.is_some(){ctx.request_repaint_after(Duration::from_millis(100));}
  egui::TopBottomPanel::top("header").show(ctx,|ui|self.header(ui));
  egui::TopBottomPanel::bottom("status").exact_height(46.).frame(egui::Frame::new().fill(rgb(13,23,39)).inner_margin(12.)).show(ctx,|ui|{
- ui.horizontal(|ui|{ui.colored_label(rgb(143,182,255),format!("● {}",self.progress.phase));ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(format!("Browser: {} ({})   |   Page delay: {}s   |   {}",self.settings.browser,self.settings.browser_mode,self.settings.website_load_interval,env!("CARGO_PKG_VERSION")));});});
+ ui.horizontal(|ui|{ui.colored_label(rgb(143,182,255),format!("{}",self.progress.phase));ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(format!("Browser: {} ({})   |   Page delay: {}s   |   {}",self.settings.browser,self.settings.browser_mode,self.settings.website_load_interval,env!("CARGO_PKG_VERSION")));});});
  });
  egui::SidePanel::left("navigation").resizable(false).exact_width(235.).frame(egui::Frame::new().fill(rgb(11,20,35)).inner_margin(16.)).show(ctx,|ui|{
- for (i,n) in [(5,"⌂  Home"),(0,"◆  Koikatsu"),(1,"◆  AI / HS2"),(2,"●  User Page"),(3,"⚙  Settings"),(4,"ⓘ  About"),(6,"↻  Check for Updates")]{
- if ui.add_sized([ui.available_width(),46.],egui::Button::new(egui::RichText::new(n).size(16.)).selected(self.screen==i)).clicked(){if i==6{self.select(4);self.check_updates();}else{self.select(i);}}
+ for (i,n) in [(5,"Home"),(0,"Koikatsu"),(1,"AI / HS2"),(2,"User Page"),(3,"Settings"),(4,"About"),(6,"Check for Updates")]{
+ if ui.add_sized([ui.available_width(),46.],egui::Button::new(egui::RichText::new(n).size(16.)).fill(if self.screen==i{rgb(47,140,255)}else{rgb(11,20,35)}).stroke(egui::Stroke::NONE)).clicked(){if i==6{self.select(4);self.check_updates();}else{self.select(i);}}
  }
  });
  egui::CentralPanel::default().frame(egui::Frame::new().fill(rgb(8,17,31)).inner_margin(34.)).show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|{
@@ -122,9 +122,9 @@ impl eframe::App for App{
  }else if self.screen==3{
  heading(ui,"Settings","Saved and reused on the next run.");
  panel(rgb(44,60,87)).show(ui,|ui|{
- egui::ComboBox::from_label("Browser").selected_text(&self.settings.browser).show_ui(ui,|ui|{for v in ["firefox","chrome","edge"]{ui.selectable_value(&mut self.settings.browser,v.into(),v);}});
- egui::ComboBox::from_label("Browser mode").selected_text(&self.settings.browser_mode).show_ui(ui,|ui|{for v in ["visible","headless"]{ui.selectable_value(&mut self.settings.browser_mode,v.into(),v);}});
- ui.horizontal(|ui|{ui.label("Page load delay (seconds)");ui.add(egui::DragValue::new(&mut self.settings.website_load_interval).range(5..=300));});
+ ui.horizontal(|ui|{ui.add_sized([160.,26.],egui::Label::new("Browser"));egui::ComboBox::from_id_salt("browser").selected_text(&self.settings.browser).show_ui(ui,|ui|{for v in ["firefox","chrome","edge"]{ui.selectable_value(&mut self.settings.browser,v.into(),v);}});});
+ ui.horizontal(|ui|{ui.add_sized([160.,26.],egui::Label::new("Browser mode"));egui::ComboBox::from_id_salt("browser_mode").selected_text(&self.settings.browser_mode).show_ui(ui,|ui|{for v in ["visible","headless"]{ui.selectable_value(&mut self.settings.browser_mode,v.into(),v);}});});
+ ui.horizontal(|ui|{ui.add_sized([160.,26.],egui::Label::new("Page load delay (seconds)"));ui.add(egui::DragValue::new(&mut self.settings.website_load_interval).range(5..=300));});
  field(ui,"WebDriver executable (optional)",&mut self.settings.driver_path);
  ui.label("Automatic driver setup uses bundled Selenium Manager. Optional driver path overrides it.");
  if ui.button("Browse driver").clicked(){if let Some(p)=rfd::FileDialog::new().pick_file(){self.settings.driver_path=p.display().to_string();}}
@@ -141,7 +141,7 @@ impl eframe::App for App{
  if self.game<2{ui.horizontal(|ui|{for (i,n) in ["Card IDs","Scene IDs","URL / Search"].iter().enumerate(){ui.selectable_value(&mut self.mode,i,*n);}});}
  if self.game<2&&self.mode<2{field(ui,"IDs (123, 125-130)",&mut self.ids);}else{
  field(ui,if self.game==2{"User Page URL"}else{"BepisDB URL (optional)"},&mut self.url);
- let recent=if self.game==2{&self.settings.recent_user_urls}else{&self.settings.recent_search_urls};egui::ComboBox::from_label("Recent URLs").selected_text("Select recent").show_ui(ui,|ui|{for s in recent{if ui.button(s).clicked(){self.url=s.clone();}}});
+ let recent=if self.game==2{&self.settings.recent_user_urls}else{&self.settings.recent_search_urls};ui.horizontal(|ui|{ui.add_sized([160.,26.],egui::Label::new("Recent URLs"));egui::ComboBox::from_id_salt("recent_urls").selected_text("Select recent").show_ui(ui,|ui|{for s in recent{if ui.button(s).clicked(){self.url=s.clone();}}});});
  if self.game<2{field(ui,"Name",&mut self.name);field(ui,"Tags",&mut self.tags);if self.game==0{field(ui,"Card Author",&mut self.author);}field(ui,"Gender",&mut self.gender);field(ui,"Personality",&mut self.personality);}else{ui.horizontal(|ui|{ui.checkbox(&mut self.types[0],"Characters");ui.checkbox(&mut self.types[1],"Clothing (KK)");ui.checkbox(&mut self.types[2],"Scenes");});}
  ui.checkbox(&mut self.hidden,"Show hidden cards");field(ui,"Pages (1 onward or 2-4)",&mut self.pages);
  }
@@ -150,7 +150,7 @@ impl eframe::App for App{
  });
  });
  }
- if self.screen<3{ui.add_space(14.);panel(rgb(47,140,255)).show(ui,|ui|{ui.label(egui::RichText::new(format!("● {}",self.progress.phase)).strong().color(rgb(134,230,181)));let p=&self.progress;
+ if self.screen<3{ui.add_space(14.);panel(rgb(47,140,255)).show(ui,|ui|{ui.label(egui::RichText::new(format!("{}",self.progress.phase)).strong().color(if self.progress.phase=="Interrupted"||!self.progress.failed.is_empty(){rgb(255,179,107)}else{rgb(134,230,181)}));let p=&self.progress;
  ui.label(format!("Page: {} / {} | Processed: {} / {} | Downloaded: {} | Skipped: {} | Failed: {}",p.page,p.pages,p.done,p.total,p.downloaded,p.skipped,p.failed.len()));
  let ratio=if p.total>0{p.done as f32/p.total as f32}else if p.phase=="Complete"{1.}else{0.};ui.add(egui::ProgressBar::new(ratio.clamp(0.,1.)).show_percentage());
  ui.horizontal(|ui|{

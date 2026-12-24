@@ -127,11 +127,26 @@ pub fn run(job:Job,tx:&Sender<Event>)->Result<Progress>{
  if index+1<missing.len(){let wait=if (index+1)%10==0{5}else{3};if wait==5{p.phase="Waiting 5 seconds".into();emit(tx,&p);log(tx,"Waiting 5 seconds to avoid overloading the website");}thread::sleep(Duration::from_secs(wait));p.phase="Downloading".into();}
  }
  for (id,path) in completed{if !valid_png(&path){p.downloaded=p.downloaded.saturating_sub(1);p.failed.push(id);log(tx,format!("Post-download verification failed: {}",path.display()));}}
+ // Stop the browser if any partial files remain, so cleanup cannot race a download.
+ let partial=snapshot(staging.path()).keys().any(|p|temp(p));
+ if job.settings.browser_mode!="headless"&&!job.settings.close_browser_after_download&&!partial{
+ // No active partial downloads remain. Preserve the user's visible browser.
+ b.keep_open();
+ }else{drop(b);}
+ let mut cleanup_error=None;
+ let mut stage=Some(staging);
+ if let Some(dir)=stage.take(){
+  let path=dir.keep();
+  for attempt in 0..10{
+   match std::fs::remove_dir_all(&path){
+    Ok(())=>{cleanup_error=None;break;},
+    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{cleanup_error=None;break;},
+    Err(e)=>{cleanup_error=Some(e);if attempt<9{thread::sleep(Duration::from_millis(500));}}
+   }
+  }
+  if let Some(e)=cleanup_error{bail!("Downloads processed, but temporary workspace cleanup failed at {}: {e}",path.display());}
+ }
  p.phase=if p.failed.is_empty(){"Complete"}else{"Finished with failures"}.into();emit(tx,&p);
- if job.settings.browser_mode!="headless"&&!job.settings.close_browser_after_download{
- // A retained browser may still be writing; preserve its isolated directory.
- b.keep_open();let path=staging.keep();log(tx,format!("Browser left open; temporary workspace retained: {}",path.display()));
- }else{drop(b);drop(staging);}
  if job.settings.notify_on_complete{let _=notify_rust::Notification::new().summary("BepisDB Downloader").body(&format!("Downloaded: {} | Skipped: {} | Failed: {}",p.downloaded,p.skipped,p.failed.len())).show();}
  Ok(p)
 }

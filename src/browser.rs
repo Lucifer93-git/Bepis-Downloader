@@ -37,7 +37,11 @@ impl Browser{
   let head=s.browser_mode=="headless";
   let log=tempfile::tempfile().context("Create WebDriver diagnostic log")?;
   let mut command=background_command(&driver);
-  if s.browser=="firefox"&&head{command.env("MOZ_HEADLESS","1").env("MOZ_HEADLESS_WIDTH","1920").env("MOZ_HEADLESS_HEIGHT","1080");}
+  if s.browser=="firefox"{
+   // Never forward automation startup to an existing personal Firefox instance.
+   command.env("MOZ_NO_REMOTE","1").env_remove("MOZ_HEADLESS").env_remove("MOZ_HEADLESS_WIDTH").env_remove("MOZ_HEADLESS_HEIGHT");
+   if head{command.env("MOZ_HEADLESS","1").env("MOZ_HEADLESS_WIDTH","1920").env("MOZ_HEADLESS_HEIGHT","1080");}
+  }
   let child=command.arg(format!("--port={port}")).stdout(Stdio::from(log.try_clone()?)).stderr(Stdio::from(log.try_clone()?)).spawn().with_context(||format!("Install a matching {exe} or select its path in Settings"))?;
   let client=Client::builder().timeout(Duration::from_secs(65)).no_proxy().build()?;
   let mut b=Self{client,base:format!("http://127.0.0.1:{port}"),session:String::new(),child:Some(child)};
@@ -45,7 +49,7 @@ impl Browser{
   if !ready{bail!("WebDriver did not start: {}",diagnostics(&log));}
   let dir=dest.to_string_lossy();
   let caps=match s.browser.as_str(){
-   "firefox"=>json!({"browserName":"firefox","moz:firefoxOptions":{"args":if head{vec!["-headless","--width=1920","--height=1080"]}else{vec![]},"prefs":{"browser.download.folderList":2,"browser.download.dir":dir,"browser.download.useDownloadDir":true,"browser.helperApps.neverAsk.saveToDisk":"image/png;application/octet-stream","dom.webnotifications.enabled":false}}}),
+   "firefox"=>json!({"browserName":"firefox","moz:firefoxOptions":{"args":if head{vec!["-no-remote","-new-instance","-headless","--width=1920","--height=1080"]}else{vec!["-no-remote","-new-instance"]},"prefs":{"browser.download.folderList":2,"browser.download.dir":dir,"browser.download.useDownloadDir":true,"browser.helperApps.neverAsk.saveToDisk":"image/png;application/octet-stream","dom.webnotifications.enabled":false}}}),
    n=>{let key=if n=="edge"{"ms:edgeOptions"}else{"goog:chromeOptions"};let mut c=json!({"browserName":if n=="edge"{"MicrosoftEdge"}else{"chrome"}});c[key]=json!({"args":if head{vec!["--headless=new","--window-size=1920,1080","--disable-notifications"]}else{vec!["--disable-notifications"]},"prefs":{"download.default_directory":dir,"download.prompt_for_download":false,"download.directory_upgrade":true}});c}
   };
   let v=b.request("POST","/session",Some(json!({"capabilities":{"alwaysMatch":caps}}))).map_err(|e|anyhow!("{e:#}\nBrowser: {} ({})\nWebDriver diagnostics: {}",s.browser,s.browser_mode,diagnostics(&log)))?;

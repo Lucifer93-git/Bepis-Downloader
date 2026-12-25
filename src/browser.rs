@@ -63,8 +63,12 @@ impl Browser{
   let r=r.send()?;let status=r.status();let v:Value=r.json()?;if !status.is_success()||v["value"]["error"].is_string(){bail!("WebDriver: {}",v["value"]["message"]);}Ok(v["value"].clone())
  }
  pub fn cmd(&self,m:&str,p:&str,body:Option<Value>)->Result<Value>{self.request(m,&format!("/session/{}{}",self.session,p),body)}
- pub fn open(&self,url:&str,delay:u64)->Result<()>{self.cmd("POST","/url",Some(json!({"url":url})))?;thread::sleep(Duration::from_secs(delay.max(5)));Ok(())}
- pub fn script(&self,script:&str,args:Vec<Value>)->Result<Value>{self.cmd("POST","/execute/sync",Some(json!({"script":script,"args":args})))}
+ fn trusted_page(raw:&str)->Result<()>{
+ let u=url::Url::parse(raw)?;
+ if u.scheme()!="https"||u.host_str()!=Some("db.bepis.moe")||u.port().is_some()||!u.username().is_empty()||u.password().is_some(){bail!("Unexpected browser destination");}Ok(())
+ }
+ pub fn open(&self,url:&str,delay:u64)->Result<()>{Self::trusted_page(url)?;self.cmd("POST","/url",Some(json!({"url":url})))?;thread::sleep(Duration::from_secs(delay.clamp(5,300)));let current=self.cmd("GET","/url",None)?;Self::trusted_page(current.as_str().ok_or_else(||anyhow!("Missing browser URL"))?)?;Ok(())}
+ pub fn script(&self,script:&str,args:Vec<Value>)->Result<Value>{let current=self.cmd("GET","/url",None)?;Self::trusted_page(current.as_str().ok_or_else(||anyhow!("Missing browser URL"))?)?;self.cmd("POST","/execute/sync",Some(json!({"script":script,"args":args})))}
  pub fn hover(&self,element:Value)->Result<()>{self.cmd("POST","/actions",Some(json!({"actions":[{"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"},"actions":[{"type":"pointerMove","duration":250,"origin":element,"x":0,"y":0}]}]})))?;thread::sleep(Duration::from_millis(400));Ok(())}
  pub fn click(&self,element:&Value)->Result<()>{let id=element["element-6066-11e4-a52e-4f735466cecf"].as_str().ok_or_else(||anyhow!("Missing Download control"))?;self.cmd("POST",&format!("/element/{id}/click"),Some(json!({})))?;Ok(())}
  pub fn keep_open(mut self){if let Some(mut child)=self.child.take(){let _=thread::spawn(move||{let _=child.wait();});}self.session.clear();}

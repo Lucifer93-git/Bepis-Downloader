@@ -12,13 +12,14 @@ fn rows(b:&Browser)->Result<Vec<(Item,Value)>>{let v=b.script(ROWS,vec![])?;let 
 fn last_page(b:&Browser,page:u32,count:usize)->Result<u32>{let v=b.script(r#"let p=0;for(let e of document.querySelectorAll('a,button')){let m=(e.href||'').match(/[?&]page=(\d+)/);if(m)p=Math.max(p,+m[1]);let t=e.innerText.trim();if(/^\d+$/.test(t)&&e.closest('.pagination,.pager,[class*=pagination]'))p=Math.max(p,+t);}let m=document.body.innerText.match(/([\d,]+)\s+(?:cards?|scenes?|results?|items?)\s+found/i);if(m)p=Math.max(p,Math.ceil(+m[1].replace(/,/g,'')/24));return p;"#,vec![])?;let n=v.as_u64().unwrap_or(0).min(100000) as u32;Ok(n.max(page).max(if count>=24{page.saturating_add(1)}else{page}))}
 fn png_index(path:&Path)->HashSet<String>{walkdir::WalkDir::new(path).into_iter().filter_entry(|e|!e.file_name().to_string_lossy().starts_with(".bepis-job-")).filter_map(|e|e.ok()).filter(|x|x.file_type().is_file()).filter_map(|x|x.file_name().to_str().map(str::to_lowercase)).filter(|n|n.ends_with(".png")).collect()}
 type Snapshot=HashMap<PathBuf,(u64,SystemTime)>;
-fn snapshot(dir:&Path)->Snapshot{std::fs::read_dir(dir).into_iter().flatten().filter_map(|e|{let e=e.ok()?;let m=e.metadata().ok()?;m.is_file().then(|| (e.path(),(m.len(),m.modified().unwrap_or(SystemTime::UNIX_EPOCH))))}).collect()}
+fn snapshot(dir:&Path)->Snapshot{std::fs::read_dir(dir).into_iter().flatten().filter_map(|e|{let e=e.ok()?;let m=std::fs::symlink_metadata(e.path()).ok()?;m.file_type().is_file().then(|| (e.path(),(m.len(),m.modified().unwrap_or(SystemTime::UNIX_EPOCH))))}).collect()}
 // Validate the PNG image without discarding game-specific bytes after IEND.
 fn valid_png(path:&Path)->bool{
  use std::io::{Read,Seek,SeekFrom};
  let Ok(mut f)=std::fs::File::open(path) else{return false;};
  let Ok(meta)=f.metadata() else{return false;};
  let size=meta.len();
+ if size>256*1024*1024{return false;}
  let mut sig=[0;8];
  if f.read_exact(&mut sig).is_err()||sig!=[137,80,78,71,13,10,26,10]{return false;}
  let mut first=true;let mut idat=false;
@@ -57,6 +58,7 @@ fn download(b:&Browser,dir:&Path,element:Option<Value>,item:&Item)->Result<PathB
  loop{
   thread::sleep(Duration::from_millis(500));
   let now=snapshot(dir);
+  if now.values().any(|(size,_)|*size>256*1024*1024){bail!("Download exceeds size limit");}
   let changed:Vec<_>=now.iter().filter(|(p,s)|before.get(*p)!=Some(*s)).collect();
   if now!=prev{last=Instant::now();}
   if now.keys().any(|p|temp(p)){candidate=None;}
@@ -80,7 +82,7 @@ pub fn run(job:Job,tx:&Sender<Event>)->Result<Progress>{
  let mut existing=png_index(&dest);
  let staging= tempfile::Builder::new().prefix(".bepis-job-").tempdir_in(&dest)?;
  let b=Browser::start(&job.settings,staging.path())?;
- let delay=job.settings.website_load_interval.max(5);
+ let delay=job.settings.website_load_interval.clamp(5,300);
  let mut plan:Vec<(u32,Item)>=vec![];
  match &job.source{
  Source::Ids(items)=>plan.extend(items.iter().cloned().map(|i|(0,i))),
@@ -89,7 +91,7 @@ pub fn run(job:Job,tx:&Sender<Event>)->Result<Progress>{
  b.open(page_url(url.clone(),*user,*hidden,page).as_str(),delay)?;
  let r=rows(&b)?;let signature:Vec<_>=r.iter().map(|(i,_)|i.clone()).collect();if signature.is_empty()||signature==previous||!signatures.insert(signature.clone()){break;}previous=signature;
  let n=last_page(&b,page,r.len())?;let limit=end.map_or(n,|e|e.min(n));p.phase="Scanning".into();p.page=page;p.pages=limit;
- for (i,_) in r{if types[i.category()]&&seen.insert(i.clone()){plan.push((page,i));}}
+ for (i,_) in r{if types[i.category()]&&seen.insert(i.clone()){if plan.len()>=MAX_ITEMS{bail!("Too many cards in one job");}plan.push((page,i));}}
  p.total=plan.len();emit(tx,&p);log(tx,format!("Scanned page {page}: {} selected so far",plan.len()));
  if page>=limit||page>=100000{break;}page+=1;
  }}
@@ -113,7 +115,8 @@ pub fn run(job:Job,tx:&Sender<Event>)->Result<Progress>{
  let mut input=std::fs::File::open(&source)?;
  let mut output=tempfile::NamedTempFile::new_in(&dest)?;
  let before=input.metadata()?;
- let copied=std::io::copy(&mut input,&mut output)?;
+ if before.len()>256*1024*1024{bail!("Card exceeds size limit");}
+ let copied=std::io::copy(&mut std::io::Read::take(&mut input,256*1024*1024+1),&mut output)?;
  let after=input.metadata()?;
  if copied!=before.len()||after.len()!=before.len()||after.modified()?!=before.modified()?{bail!("Downloaded file changed during copy");}
  output.as_file().sync_all()?;

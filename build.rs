@@ -66,6 +66,13 @@ fn make_icon(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=assets/app-icon.png");
+    println!("cargo:rerun-if-env-changed=GITHUB_REF_NAME");
+    println!("cargo:rerun-if-env-changed=GITHUB_REF_TYPE");
+    if env::var("GITHUB_REF_TYPE").as_deref()==Ok("tag") {
+        if let Ok(tag)=env::var("GITHUB_REF_NAME") {
+            println!("cargo:rustc-env=BEPIS_RELEASE_TAG={tag}");
+        }
+    }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return Ok(());
     }

@@ -13,7 +13,8 @@ fn background_command(program:impl AsRef<std::ffi::OsStr>)->Command{
 // Selenium Manager is a standalone native executable; no Python runtime is needed.
 fn resolve_driver(browser:&str,exe:&str)->Result<std::path::PathBuf>{
  let bundled=std::env::current_exe()?.parent().ok_or_else(||anyhow!("Missing app directory"))?.join(if cfg!(windows){"selenium-manager.exe"}else{"selenium-manager"});
- let manager=if bundled.is_file(){bundled}else{std::path::PathBuf::from("selenium-manager")};
+ let internal=bundled.parent().unwrap_or(Path::new(".")).join("_internal").join(bundled.file_name().unwrap());
+ let manager=if internal.is_file(){internal}else if bundled.is_file(){bundled}else{std::path::PathBuf::from(if cfg!(windows){"selenium-manager.exe"}else{"selenium-manager"})};
  let result=background_command(manager).args(["--browser",browser,"--output","json","--avoid-browser-download"]).output();
  if let Ok(output)=result{
   if output.status.success(){if let Ok(v)=serde_json::from_slice::<Value>(&output.stdout){

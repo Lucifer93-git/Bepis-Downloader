@@ -85,11 +85,13 @@ pub fn run(job:Job,tx:&Sender<Event>)->Result<Progress>{
  match &job.source{
  Source::Ids(items)=>plan.extend(items.iter().cloned().map(|i|(0,i))),
  Source::Listing{url,user,hidden,start,end,types}=>{
- let mut page=*start;let mut seen=HashSet::new();let mut previous=vec![];let mut signatures=HashSet::new();loop{
+ let mut page=*start;if page>10000u32.div_ceil(24){bail!("Page is outside the BepisDB search result window");}let mut seen=HashSet::new();let mut previous=vec![];let mut signatures=HashSet::new();loop{
  b.open(page_url(url.clone(),*user,*hidden,page).as_str(),delay)?;
  let r=rows(&b)?;let signature:Vec<_>=r.iter().map(|(i,_)|i.clone()).collect();if signature.is_empty()||signature==previous||!signatures.insert(signature.clone()){break;}previous=signature;
- let n=last_page(&b,page,r.len())?;let limit=end.map_or(n,|e|e.min(n));p.phase="Scanning".into();p.page=page;p.pages=limit;
- for (i,_) in r{if types[i.category()]&&seen.insert(i.clone()){if plan.len()>=MAX_ITEMS{bail!("Too many cards in one job");}plan.push((page,i));}}
+ let n=last_page(&b,page,r.len())?;let limit=end.map_or(n,|e|e.min(n));
+ // BepisDB documents a 10,000-result search window; stop at that window.
+ let limit=limit.min(10000u32.div_ceil(24));p.phase="Scanning".into();p.page=page;p.pages=limit;
+ for (i,_) in r.into_iter().take((10000usize.saturating_sub((page as usize-1)*24)).min(24)){if types[i.category()]&&seen.insert(i.clone()){if plan.len()>=MAX_ITEMS{bail!("Too many cards in one job");}plan.push((page,i));}}
  p.total=plan.len();emit(tx,&p);log(tx,format!("Scanned page {page}: {} selected so far",plan.len()));
  if page>=limit||page>=100000{break;}page+=1;
  }}

@@ -5,7 +5,7 @@ use std::{io::{Read,Write},path::{Path,PathBuf},process::Command,time::Duration}
 const REPO:&str="Lucifer93-git/Bepis-Downloader";
 #[derive(Clone,Debug)]
 pub struct Update{pub version:String,pub url:String,pub sha:String,pub size:u64}
-fn client()->Result<Client>{Ok(Client::builder().user_agent("BepisDB-Rust").timeout(Duration::from_secs(120)).build()?)}
+fn client()->Result<Client>{Ok(Client::builder().https_only(true).redirect(reqwest::redirect::Policy::custom(|attempt|{let u=attempt.url();if attempt.previous().len()>=5||u.scheme()!="https"||!matches!(u.host_str(),Some("github.com"|"api.github.com"|"release-assets.githubusercontent.com"|"objects.githubusercontent.com")){attempt.error("Untrusted update redirect")}else{attempt.follow()}})).user_agent("BepisDB-Rust").timeout(Duration::from_secs(120)).build()?)}
 pub fn check()->Result<Option<Update>>{
  let Some(current)=option_env!("BEPIS_RELEASE_TAG").and_then(release_key) else {return Ok(None);};
  let releases:Vec<serde_json::Value>=client()?.get(format!("https://api.github.com/repos/{REPO}/releases?per_page=100")).send()?.error_for_status()?.json()?;
@@ -47,7 +47,7 @@ pub fn prepare(update:&Update,mut progress:impl FnMut(u64,u64))->Result<PathBuf>
   let entry_name=if name=="selenium-manager.exe" && z.index_for_name("_internal/selenium-manager.exe").is_some(){"_internal/selenium-manager.exe"}else{name};
   let mut entry=z.by_name(entry_name).with_context(||format!("Missing {name}"))?;
   if entry.size()>256*1024*1024{bail!("Oversized update entry");}
-  let mut out=std::fs::File::create(payload.join(name))?;std::io::copy(&mut entry,&mut out)?;
+  let mut out=std::fs::File::create(payload.join(name))?;let expected=entry.size();let copied=std::io::copy(&mut entry.take(256*1024*1024+1),&mut out)?;if copied!=expected||copied>256*1024*1024{bail!("Invalid update entry size");}
  }
  Ok(work.keep())
 }

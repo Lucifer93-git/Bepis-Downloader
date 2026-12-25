@@ -19,7 +19,6 @@ fn valid_png(path:&Path)->bool{
  let Ok(mut f)=std::fs::File::open(path) else{return false;};
  let Ok(meta)=f.metadata() else{return false;};
  let size=meta.len();
- if size>256*1024*1024{return false;}
  let mut sig=[0;8];
  if f.read_exact(&mut sig).is_err()||sig!=[137,80,78,71,13,10,26,10]{return false;}
  let mut first=true;let mut idat=false;
@@ -58,7 +57,6 @@ fn download(b:&Browser,dir:&Path,element:Option<Value>,item:&Item)->Result<PathB
  loop{
   thread::sleep(Duration::from_millis(500));
   let now=snapshot(dir);
-  if now.values().any(|(size,_)|*size>256*1024*1024){bail!("Download exceeds size limit");}
   let changed:Vec<_>=now.iter().filter(|(p,s)|before.get(*p)!=Some(*s)).collect();
   if now!=prev{last=Instant::now();}
   if now.keys().any(|p|temp(p)){candidate=None;}
@@ -115,8 +113,7 @@ pub fn run(job:Job,tx:&Sender<Event>)->Result<Progress>{
  let mut input=std::fs::File::open(&source)?;
  let mut output=tempfile::NamedTempFile::new_in(&dest)?;
  let before=input.metadata()?;
- if before.len()>256*1024*1024{bail!("Card exceeds size limit");}
- let copied=std::io::copy(&mut std::io::Read::take(&mut input,256*1024*1024+1),&mut output)?;
+ let copied=std::io::copy(&mut input,&mut output)?;
  let after=input.metadata()?;
  if copied!=before.len()||after.len()!=before.len()||after.modified()?!=before.modified()?{bail!("Downloaded file changed during copy");}
  output.as_file().sync_all()?;

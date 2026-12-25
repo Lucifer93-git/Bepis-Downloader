@@ -2,6 +2,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::PathBuf};
 use url::Url;
+pub const MAX_ITEMS:usize=100_001;
 pub const BASE: &str = "https://db.bepis.moe";
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -51,14 +52,16 @@ pub fn ids(raw:&str,route:&str)->Result<Vec<Item>>{
   let (a,b)=token.split_once('-').unwrap_or((token,token));
   let a:u64=a.trim().parse()?;let b:u64=b.trim().parse()?;
   if a.abs_diff(b)>100_000{bail!("ID range too large");}
-  let mut n=a;loop{if seen.insert(n){out.push(Item{route:route.into(),id:n});}if n==b{break;}if a<b{n+=1}else{n-=1}}
+  let mut n=a;loop{if seen.insert(n){if out.len()>=MAX_ITEMS{bail!("Too many IDs in one job");}out.push(Item{route:route.into(),id:n});}if n==b{break;}if a<b{n+=1}else{n-=1}}
  }if out.is_empty(){bail!("Enter at least one ID");}Ok(out)
 }
-pub fn pages(raw:&str)->Result<(u32,Option<u32>)>{let s=raw.trim();let (a,b)=match s.split_once('-'){Some((a,b))=>(a.trim().parse::<u32>()?,Some(b.trim().parse::<u32>()?)),None=>(s.parse::<u32>()?,None)};if a==0||b.is_some_and(|b|b<a){bail!("Invalid page range");}Ok((a,b))}
+pub fn pages(raw:&str)->Result<(u32,Option<u32>)>{let s=raw.trim();let (a,b)=match s.split_once('-'){Some((a,b))=>(a.trim().parse::<u32>()?,Some(b.trim().parse::<u32>()?)),None=>(s.parse::<u32>()?,None)};if a==0||a>100000||b.is_some_and(|b|b<a||b>100000){bail!("Invalid page range");}Ok((a,b))}
 pub fn validate_url(raw:&str,route:&str,user:bool)->Result<Url>{
  let raw=raw.trim();let mut u=Url::parse(&if raw.contains("://"){raw.to_owned()}else{format!("https://{raw}")})?;
  if matches!(u.host_str(),Some("bepis.moe"|"www.db.bepis.moe")){u.set_host(Some("db.bepis.moe"))?;}
  if u.host_str()!=Some("db.bepis.moe")||!matches!(u.scheme(),"http"|"https")||!u.username().is_empty()||u.password().is_some()||u.port().is_some(){bail!("Use a BepisDB URL");}
+ u.set_scheme("https").map_err(|_|anyhow::anyhow!("Invalid URL scheme"))?;
+ u.set_fragment(None);
  let path=u.path().trim_end_matches('/');
  if user {if !path.strip_prefix("/user/").is_some_and(|v|!v.is_empty()&&v.bytes().all(|c|c.is_ascii_digit())){bail!("Expected /user/ID");}}
  else if path!=format!("/{route}"){bail!("URL does not match selected game");}Ok(u)

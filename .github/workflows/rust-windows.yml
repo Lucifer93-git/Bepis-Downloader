@@ -1,15 +1,10 @@
 name: Rust Windows validation
 on:
-  workflow_dispatch:
-    inputs:
-      release_tag:
-        description: Existing release tag (e.g. r40, r40-alpha, r40-beta, r40-gamma, r40-rc.1)
-        type: string
-        required: false
-      publish_prerelease:
-        description: Publish the Cargo version as a Rust prerelease after validation
-        type: boolean
-        default: false
+  release:
+    types: [published]
+concurrency:
+  group: windows-release-${{ github.event.release.id }}
+  cancel-in-progress: false
 permissions:
   contents: read
 jobs:
@@ -17,12 +12,22 @@ jobs:
     runs-on: windows-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      skip: ${{ steps.eligibility.outputs.skip }}
     steps:
-      - uses: actions/checkout@v5
+      - name: Check release eligibility
+        id: eligibility
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^r[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?
         with:
-          ref: ${{ inputs.release_tag != '' && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
+          ref: ${{ github.sha }}
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.eligibility.outputs.skip == 'false'
       - name: Read package version
+        if: steps.eligibility.outputs.skip == 'false'
         id: version
         shell: pwsh
         run: |
@@ -33,6 +38,7 @@ jobs:
           if ($env:GITHUB_REF_NAME -like 'rust-v*' -and $env:GITHUB_REF_NAME -ne "rust-v$version") { throw "Tag and Cargo version differ" }
           "version=$version" >> $env:GITHUB_OUTPUT
       - name: Obtain standalone Selenium Manager
+        if: steps.eligibility.outputs.skip == 'false'
         shell: pwsh
         run: |
           python -m pip install selenium==4.35.0
@@ -43,8 +49,11 @@ jobs:
           & package/selenium-manager.exe --version
           if ($LASTEXITCODE -ne 0) { throw "Selenium Manager failed" }
       - run: cargo test
+        if: steps.eligibility.outputs.skip == 'false'
       - run: cargo build --release
+        if: steps.eligibility.outputs.skip == 'false'
       - name: Stage portable Windows package
+        if: steps.eligibility.outputs.skip == 'false'
         shell: pwsh
         run: |
           Copy-Item target/release/bepis-downloader.exe package/
@@ -59,20 +68,24 @@ jobs:
           if ($process.ExitCode -ne 0) { throw "CLI smoke test failed with exit code $($process.ExitCode)" }
           if (!(Select-String -Path $helpLog -Pattern "Usage:" -Quiet)) { throw "CLI help output missing" }
       - uses: actions/upload-artifact@v5
+        if: steps.eligibility.outputs.skip == 'false'
         with:
           name: BepisDB-Rust-development-Windows
           path: package/
           if-no-files-found: error
       - name: Create release ZIP
+        if: steps.eligibility.outputs.skip == 'false'
         shell: pwsh
         run: |
           Compress-Archive -Path package/* -DestinationPath "BepisDB-Rust-${{ steps.version.outputs.version }}-Windows.zip"
       - uses: actions/upload-artifact@v5
+        if: steps.eligibility.outputs.skip == 'false'
         with:
           name: release-zip
           path: BepisDB-Rust-*-Windows.zip
           if-no-files-found: error
       - uses: actions/upload-artifact@v5
+        if: steps.eligibility.outputs.skip == 'false'
         with:
           name: windows-executables
           path: |
@@ -81,8 +94,7 @@ jobs:
           if-no-files-found: error
   publish:
     needs: build
-    if: >-
-      ${{ startsWith(github.ref, 'refs/tags/r') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') || (github.ref_name == github.event.repository.default_branch && ((github.event_name == 'workflow_dispatch' && inputs.publish_prerelease) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Release Rust prerelease: ')))) }}
+    if: needs.build.outputs.skip == 'false'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -97,28 +109,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build.outputs.version }}
-          REQUESTED_TAG: ${{ inputs.release_tag }}
+          REQUESTED_TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
-          tag="rust-v$VERSION"
-          if [[ -n "$REQUESTED_TAG" ]]; then
-            [[ "$REQUESTED_TAG" =~ ^r[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]] || { echo "Invalid release tag"; exit 1; }
-            tag="$REQUESTED_TAG"
-          elif [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            tag="$GITHUB_REF_NAME"
-          fi
-          if [[ "$tag" =~ ^r[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]]; then
-            mv "BepisDB-Rust-$VERSION-Windows.zip" "BepisDB-$tag-Windows.zip"
-            asset="BepisDB-$tag-Windows.zip"
-            sha256sum "$asset" bepis-downloader.exe selenium-manager.exe > "$asset.sha256"
-            if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == "$tag" ]] || exit 1
-              gh release create "$tag" --verify-tag --repo "$GITHUB_REPOSITORY" --title "Bepis Downloader $tag" --notes "Validated Windows build. Download the ZIP for the complete portable package."
-            fi
-            gh release upload "$tag" "$asset" "$asset.sha256" bepis-downloader.exe selenium-manager.exe --clobber --repo "$GITHUB_REPOSITORY"
-            exit 0
-          fi
-          asset="BepisDB-Rust-$VERSION-Windows.zip"
-          test -f "$asset"
-          sha256sum "$asset" > "$asset.sha256"
-          gh release create "$tag" "$asset" "$asset.sha256" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "BepisDB Downloader V2 $VERSION" --prerelease --latest=false --notes "Rust alpha prerelease. Windows compilation, unit tests and CLI smoke test passed. Live BepisDB browser downloads and self-update installation still require testing. Python r38 remains the legacy stable version."
+          tag="$REQUESTED_TAG"
+          [[ "$tag" =~ ^r[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]] || exit 1
+          asset="BepisDB-$tag-Windows.zip"
+          mv "BepisDB-Rust-$VERSION-Windows.zip" "$asset"
+          sha256sum "$asset" bepis-downloader.exe selenium-manager.exe > "$asset.sha256"
+          gh release upload "$tag" "$asset" bepis-downloader.exe selenium-manager.exe --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$tag" "$asset.sha256" --clobber --repo "$GITHUB_REPOSITORY"

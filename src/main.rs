@@ -10,6 +10,7 @@ struct App{
  base:String,folder:String,progress:Progress,logs:String,details:bool,receiver:Option<Receiver<Event>>,destination:Option<PathBuf>,message:String,banner:Option<egui::TextureHandle>,logo:Option<egui::TextureHandle>,update_rx:Option<Receiver<UpdateEvent>>,available_update:Option<updater::Update>,
 }
 fn texture(ctx:&egui::Context,name:&str,bytes:&[u8])->Option<egui::TextureHandle>{let img=image::load_from_memory(bytes).ok()?.to_rgba8();let size=[img.width() as usize,img.height() as usize];Some(ctx.load_texture(name,egui::ColorImage::from_rgba_unmultiplied(size,img.as_raw()),Default::default()))}
+fn release_version()-> &'static str { option_env!("BEPIS_RELEASE_TAG").unwrap_or(env!("CARGO_PKG_VERSION")) }
 fn rgb(r:u8,g:u8,b:u8)->egui::Color32{egui::Color32::from_rgb(r,g,b)}
 fn panel(color:egui::Color32)->egui::Frame{egui::Frame::new().fill(rgb(16,27,46)).stroke(egui::Stroke::new(1.,color)).corner_radius(14.).inner_margin(22.)}
 fn heading(ui:&mut egui::Ui,title:&str,subtitle:&str){ui.label(egui::RichText::new(title).size(30.).strong());ui.label(egui::RichText::new(subtitle).size(16.).color(rgb(158,176,208)));ui.add_space(18.);}
@@ -31,6 +32,16 @@ fn folder_field(ui:&mut egui::Ui,label:&str,value:&mut String){ui.horizontal(|ui
 fn open_path(p:&std::path::Path){#[cfg(target_os="windows")]let _=std::process::Command::new("explorer.exe").arg(p).spawn();#[cfg(not(target_os="windows"))]let _=std::process::Command::new("xdg-open").arg(p).spawn();}
 impl App{
  fn new(cc:&eframe::CreationContext<'_>)->Self{
+ #[cfg(windows)]
+ {
+ let root=std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(||PathBuf::from(r"C:\Windows"));
+ if let Ok(bytes)=std::fs::read(root.join("Fonts").join("segoeui.ttf")){
+ let mut fonts=egui::FontDefinitions::default();
+ fonts.font_data.insert("Segoe UI".into(),egui::FontData::from_owned(bytes).into());
+ fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0,"Segoe UI".into());
+ cc.egui_ctx.set_fonts(fonts);
+ }
+ }
  let mut style=(*cc.egui_ctx.style()).clone();
  style.visuals=egui::Visuals::dark();
  style.visuals.panel_fill=rgb(8,17,31);
@@ -82,9 +93,9 @@ impl App{
  if let Some(tex)=&self.banner{let ratio=rect.width()/rect.height();let img=tex.aspect_ratio();let (u,v)=if ratio>img{(1.,img/ratio)}else{(ratio/img,1.)};let uv=egui::Rect::from_center_size(egui::pos2(0.5,0.5),egui::vec2(u,v));p.image(tex.id(),rect,uv,egui::Color32::WHITE);}
  let fade=(rect.width()*0.48).max(720.).min(rect.width());let mut mesh=egui::Mesh::default();let left=egui::Color32::from_rgba_unmultiplied(10,21,40,248);let right=egui::Color32::TRANSPARENT;
  mesh.colored_vertex(rect.left_top(),left);mesh.colored_vertex(egui::pos2(rect.left()+fade,rect.top()),right);mesh.colored_vertex(egui::pos2(rect.left()+fade,rect.bottom()),right);mesh.colored_vertex(rect.left_bottom(),left);mesh.add_triangle(0,1,2);mesh.add_triangle(0,2,3);p.add(egui::Shape::mesh(mesh));
- if let Some(tex)=&self.logo{let r=egui::Rect::from_min_size(rect.left_top()+egui::vec2(28.,31.),egui::vec2(64.,64.));p.image(tex.id(),r,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),egui::Color32::WHITE);}
+ if let Some(tex)=&self.logo{let r=egui::Rect::from_min_size(rect.left_top()+egui::vec2(28.,31.),egui::vec2(54.,54.));p.image(tex.id(),r,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),egui::Color32::WHITE);}
  outlined(p,rect.left_top()+egui::vec2(110.,24.),"BepisDB Downloader",35.,rgb(233,240,255));
- outlined(p,rect.left_top()+egui::vec2(110.,78.),&format!("{}   •   Updated by LuC!f3r",env!("CARGO_PKG_VERSION")),16.,rgb(157,184,255));
+ outlined(p,rect.left_top()+egui::vec2(110.,78.),&format!("{}   •   Updated by LuC!f3r",release_version()),16.,rgb(157,184,255));
  }
  fn check_updates(&mut self){if self.update_rx.is_some()||self.receiver.is_some(){return;}let (tx,rx)=mpsc::channel();self.update_rx=Some(rx);std::thread::spawn(move||{let _=tx.send(UpdateEvent::Checked(updater::check()));});}
  fn install_update(&mut self){if self.update_rx.is_some()||self.receiver.is_some(){return;}let Some(update)=self.available_update.clone()else{return;};let (tx,rx)=mpsc::channel();self.update_rx=Some(rx);std::thread::spawn(move||{let result=updater::prepare(&update,|n,total|{let _=tx.send(UpdateEvent::Progress(n,total));});let _=tx.send(UpdateEvent::Prepared(result));});}
@@ -106,14 +117,14 @@ impl eframe::App for App{
  if self.receiver.is_some()||self.update_rx.is_some(){ctx.request_repaint_after(Duration::from_millis(100));}
  egui::TopBottomPanel::top("header").show(ctx,|ui|self.header(ui));
  egui::TopBottomPanel::bottom("status").exact_height(46.).frame(egui::Frame::new().fill(rgb(13,23,39)).inner_margin(12.)).show(ctx,|ui|{
- ui.horizontal(|ui|{ui.colored_label(rgb(143,182,255),format!("{}",self.progress.phase));ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(format!("Browser: {} ({})   |   Page delay: {}s   |   {}",self.settings.browser,self.settings.browser_mode,self.settings.website_load_interval,env!("CARGO_PKG_VERSION")));});});
+ ui.horizontal(|ui|{ui.colored_label(rgb(143,182,255),format!("{}",self.progress.phase));ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(format!("Browser: {} ({})   |   Page delay: {}s   |   {}",self.settings.browser,self.settings.browser_mode,self.settings.website_load_interval,release_version()));});});
  });
- egui::SidePanel::left("navigation").resizable(false).exact_width(235.).frame(egui::Frame::new().fill(rgb(11,20,35)).inner_margin(16.)).show(ctx,|ui|{
+ egui::SidePanel::left("navigation").resizable(false).exact_width(195.).frame(egui::Frame::new().fill(rgb(11,20,35)).inner_margin(16.)).show(ctx,|ui|{
  for (i,n) in [(5,"Home"),(0,"Koikatsu"),(1,"AI / HS2"),(2,"User Page"),(3,"Settings"),(4,"About"),(6,"Check for Updates")]{
  if ui.add_sized([ui.available_width(),46.],egui::Button::new(egui::RichText::new(n).size(16.)).fill(if self.screen==i{rgb(47,140,255)}else{rgb(11,20,35)}).stroke(egui::Stroke::NONE)).clicked(){if i==6{self.select(4);self.check_updates();}else{self.select(i);}}
  }
  });
- egui::CentralPanel::default().frame(egui::Frame::new().fill(rgb(8,17,31)).inner_margin(34.)).show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|{
+ egui::CentralPanel::default().frame(egui::Frame::new().fill(rgb(8,17,31)).inner_margin(24.)).show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|{
  if self.screen==5{
  heading(ui,"Select Download Mode","Choose how you want to download from BepisDB.");
  ui.columns(4,|cols|{for (i,(title,desc,color,target)) in [
@@ -121,7 +132,7 @@ impl eframe::App for App{
  ("AI / HS2","AI Shoujo and Honey Select 2 cards, scenes, URLs, and searches.",rgb(47,140,255),1),
  ("User Page","Download directly from a BepisDB user profile, including hidden cards.",rgb(34,181,115),2),
  ("Updates","Check GitHub for a newer downloader version.",rgb(243,154,47),4)
- ].into_iter().enumerate(){panel(color).show(&mut cols[i],|ui|{let width=ui.available_width();ui.set_min_width(width);ui.set_min_height(220.);ui.with_layout(egui::Layout::top_down(egui::Align::LEFT),|ui|{ui.add_sized([width,32.],egui::Label::new(egui::RichText::new(title).size(22.).strong()));ui.allocate_ui_with_layout(egui::vec2(width,110.),egui::Layout::top_down(egui::Align::LEFT),|ui|{ui.add(egui::Label::new(egui::RichText::new(desc).color(rgb(158,176,208))).wrap());});});if ui.add_sized([width,42.],egui::Button::new("Open").fill(color)).clicked(){self.select(target);if target==4{self.check_updates();}}});}});
+ ].into_iter().enumerate(){panel(color).show(&mut cols[i],|ui|{let width=ui.available_width();ui.set_min_width(width);ui.set_min_height(220.);ui.with_layout(egui::Layout::top_down(egui::Align::LEFT),|ui|{ui.add_sized([width,32.],egui::Label::new(egui::RichText::new(title).size(22.).strong()));ui.allocate_ui_with_layout(egui::vec2(width,110.),egui::Layout::top_down(egui::Align::LEFT),|ui|{ui.add(egui::Label::new(egui::RichText::new(desc).color(rgb(158,176,208))).wrap());});});if ui.add_sized([width,42.],egui::Button::new("Open →").fill(color)).clicked(){self.select(target);if target==4{self.check_updates();}}});}});
  }else if self.screen==3{
  heading(ui,"Settings","Saved and reused on the next run.");
  panel(rgb(44,60,87)).show(ui,|ui|{
@@ -135,7 +146,7 @@ impl eframe::App for App{
  ui.checkbox(&mut self.settings.notify_on_complete,"Windows notification when download finishes");ui.checkbox(&mut self.settings.close_browser_after_download,"Close browser after download");if ui.button("Save Settings").clicked(){self.message=match self.settings.save(){Ok(())=>"Settings saved".into(),Err(e)=>e.to_string()};}
  });
  }else if self.screen==4{
- heading(ui,"About",&format!("BepisDB Downloader {}",env!("CARGO_PKG_VERSION")));ui.label(format!("Rust development build {}",env!("CARGO_PKG_VERSION")));ui.label("Original project: BepisDB-downloader by 0AwsD0");ui.hyperlink("https://github.com/0AwsD0/BepisDB-downloader");ui.label("Updated by LuC!f3r");ui.hyperlink("https://github.com/Lucifer93-git/Bepis-Downloader/releases");if ui.button("Check for Updates").clicked(){self.check_updates();}
+ heading(ui,"About",&format!("BepisDB Downloader {}",release_version()));ui.label(format!("Rust development build {}",release_version()));ui.label("Original project: BepisDB-downloader by 0AwsD0");ui.hyperlink("https://github.com/0AwsD0/BepisDB-downloader");ui.label("Updated by LuC!f3r");ui.hyperlink("https://github.com/Lucifer93-git/Bepis-Downloader/releases");if ui.button("Check for Updates").clicked(){self.check_updates();}
  if let Some(v)=&self.available_update{ui.label(format!("New version: {}",v.version));if ui.add_enabled(cfg!(windows)&&self.receiver.is_none()&&self.update_rx.is_none(),egui::Button::new("Update now")).clicked(){self.install_update();}}
  }else{
  heading(ui,["Koikatsu (KK)","AI Shoujo / Honey Select 2","User Page Download"][self.game],if self.game==2{"Directly downloads from the rendered user page without opening every card detail page."}else{"Direct IDs and listing/search downloads use the same safe completion and skip logic."});
@@ -162,12 +173,12 @@ impl eframe::App for App{
  if ui.add_enabled(!self.progress.failed.is_empty(),egui::Button::new("Export Failed IDs")).clicked(){if let Some(p)=rfd::FileDialog::new().set_file_name("bepis-failed-ids.txt").save_file(){self.message=match std::fs::write(p,self.progress.failed.join("\n")){Ok(())=>"Exported failed IDs".into(),Err(e)=>e.to_string()};}}
  });
  });}
- if self.screen<3{ui.add_space(12.);panel(rgb(44,60,87)).show(ui,|ui|{
- if ui.button(if self.details{"Hide Details"}else{"Show Details"}).clicked(){self.details=!self.details;}
+ if self.screen<3||self.screen==5{ui.add_space(12.);panel(rgb(44,60,87)).show(ui,|ui|{
+ ui.horizontal(|ui|{if ui.button(if self.details{"Hide Details"}else{"Show Details"}).clicked(){self.details=!self.details;}ui.label("Raw downloader output");});
  if self.details{egui::ScrollArea::vertical().id_salt("raw").max_height(220.).stick_to_bottom(true).show(ui,|ui|{ui.add(egui::TextEdit::multiline(&mut self.logs.as_str()).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).interactive(false));});}
  });}
  if !self.message.is_empty()&&(self.screen>=3||self.progress.phase!="Interrupted"){ui.separator();ui.label(&self.message);}
  });});
  }
 }
-fn main()->eframe::Result<()> {if std::env::args_os().len()>1{if let Err(e)=cli::run(){eprintln!("{e:#}");std::process::exit(1);}return Ok(());}let icon=eframe::icon_data::from_png_bytes(include_bytes!("../assets/app-icon.png")).ok();let options=eframe::NativeOptions{viewport:{let v=egui::ViewportBuilder::default();if let Some(icon)=icon{v.with_icon(icon)}else{v}}.with_inner_size([1380.,860.]).with_min_inner_size([1120.,720.]),..Default::default()};eframe::run_native("BepisDB Downloader",options,Box::new(|cc|Ok(Box::new(App::new(cc)))))}
+fn main()->eframe::Result<()> {if std::env::args_os().len()>1{if let Err(e)=cli::run(){eprintln!("{e:#}");std::process::exit(1);}return Ok(());}let icon=eframe::icon_data::from_png_bytes(include_bytes!("../assets/app-icon.png")).ok();let options=eframe::NativeOptions{viewport:{let v=egui::ViewportBuilder::default();if let Some(icon)=icon{v.with_icon(icon)}else{v}}.with_inner_size([1380.,860.]).with_min_inner_size([1120.,720.]),..Default::default()};eframe::run_native(&format!("BepisDB Downloader {} - LuC!f3r",release_version()),options,Box::new(|cc|Ok(Box::new(App::new(cc)))))}
